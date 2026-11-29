@@ -64,6 +64,10 @@ export class NetManager {
   roster: RosterEntry[] = [];
   /** host กดเริ่มแล้ว — client เห็นค่านี้แล้วพาตัวเองเข้าห้องฝึก */
   started: boolean = false;
+  /** โหมดที่ host เลือกตอนเริ่ม: ห้องฝึก หรือ ออกล่า (The World) */
+  mode: 'training' | 'world' = 'training';
+  /** seed แมพของโหมดออกล่า — host สุ่ม ส่งให้ทุกคนผ่านรายชื่อห้อง */
+  worldSeed: number = 0;
   /** ฉากตั้งไว้แสดงข้อความสั้น ๆ (toast) — ฉากต้องตั้งเป็น null ตอน SHUTDOWN */
   onLog: ((msg: string) => void) | null = null;
   /** ข้อความเกมที่ไม่ใช่ ping/pong/full/room — D2-2 ใช้รับสถานะผู้เล่น */
@@ -231,8 +235,10 @@ export class NetManager {
   }
 
   /** host กดเริ่ม — ประกาศให้ทุกคนพาตัวเองเข้าห้องฝึก */
-  startGame() {
+  startGame(mode: 'training' | 'world' = 'training') {
     if (this.role !== 'host') return;
+    this.mode = mode;
+    this.worldSeed = mode === 'world' ? 1 + Math.floor(Math.random() * 999999999) : 0;
     this.started = true;
     this.sendRoom();
   }
@@ -255,6 +261,8 @@ export class NetManager {
     this.names.clear();
     this.nextNo = 2;
     this.roster = [];
+    this.mode = 'training';
+    this.worldSeed = 0;
     this.started = false;
     this.role = null;
     this.status = 'idle';
@@ -329,7 +337,7 @@ export class NetManager {
       list.push({ id, name: this.names.get(id) || 'ผู้เล่น', host: false });
     }
     this.roster = list;
-    this.broadcast({ t: 'room', players: list, started: this.started });
+    this.broadcast({ t: 'room', players: list, started: this.started, mode: this.mode, seed: this.worldSeed });
   }
 
   private openPeer(id: string | null, onError: ((e: any) => boolean) | null) {
@@ -503,6 +511,8 @@ export class NetManager {
         if (this.role === 'client' && Array.isArray(m.players)) {
           this.roster = m.players;
           this.started = m.started === true;
+          this.mode = m.mode === 'world' ? 'world' : 'training';
+          this.worldSeed = typeof m.seed === 'number' ? m.seed : 0;
         }
         break;
       case 'full':

@@ -237,7 +237,8 @@ export class OnlineScene extends Phaser.Scene {
     }
 
     if (isHost) {
-      this.btn(cx, 455, 320, 60, 'เริ่ม', BASE_COLOR.green, true, 30, () => this.startAsHost(), `${net.roster.length} คนในห้อง`);
+      this.btn(cx - 170, 455, 320, 60, 'ออกล่า', BASE_COLOR.green, true, 30, () => this.startAsHost('world'), `${net.roster.length} คนในห้อง`);
+      this.btn(cx + 170, 455, 320, 60, 'ห้องฝึก', BASE_COLOR.blue, true, 26, () => this.startAsHost('training'), 'ทดสอบท่า');
     } else {
       this.btn(cx, 455, 320, 60, 'รอ host เริ่ม…', BASE_COLOR.paper, false, 20, () => undefined);
     }
@@ -265,9 +266,9 @@ export class OnlineScene extends Phaser.Scene {
     net.joinRoom(this.joinCode);
   }
 
-  private startAsHost() {
+  private startAsHost(mode: 'training' | 'world') {
     if (this.leaving || net.role !== 'host') return;
-    net.startGame();
+    net.startGame(mode);
     this.goTraining();
   }
 
@@ -303,7 +304,7 @@ export class OnlineScene extends Phaser.Scene {
     this.leaving = true;
     saveGame();
     sfx.whoosh();
-    this.scene.start('GameScene');
+    this.scene.start(net.mode === 'world' ? 'WorldScene' : 'GameScene');
   }
 
   /** พิมพ์เลขจากคีย์บอร์ด (เฉพาะตอนอยู่หน้าใส่รหัส) */

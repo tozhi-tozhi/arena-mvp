@@ -4,7 +4,9 @@
 import Phaser from 'phaser';
 import { GAME_WIDTH, GAME_HEIGHT, WALL_THICKNESS, SPRITE_SCALE, DEPTH, DEV_TOOLS, VIEW_SCALE } from '../config';
 import { TILE_SIZE, GROUND_LOOT_PER_SPOT } from '../data/world';
-import { generateArea, type AreaLayout } from '../systems/AreaGenerator';
+import { generateArea, makeRng, type AreaLayout } from '../systems/AreaGenerator';
+import { net } from '../systems/NetManager';
+import { NetGhosts } from '../systems/NetGhosts';
 import { bakeAreaTextures, tileKey, propKey } from '../systems/areaTextures';
 import { UiCamera } from '../systems/UiCamera';
 import { PlayerActor } from '../actors/PlayerActor';
@@ -62,6 +64,8 @@ export class WorldScene extends Phaser.Scene {
   private returnGate!: AreaGate;
   private exitGate!: AreaGate;
   private tripEnded = false;
+  private netWorld = false; // ออกล่าออนไลน์: แมพ seed เดียวกับ host
+  private netGhosts: NetGhosts | null = null;
   private items: DroppedItem[] = [];
   private pouchText!: Phaser.GameObjects.Text;
   private lastPouchLabel = '';
@@ -120,6 +124,7 @@ export class WorldScene extends Phaser.Scene {
 
   init(data?: { continueTrip?: boolean; areaIndex?: number }) {
     this.tripEnded = false;
+    this.netWorld = !!net.role && net.status === 'online' && net.mode === 'world' && net.started;
     this.items = [];
     this.lastPouchLabel = '';
     this.isTransitioning = false;
@@ -175,7 +180,7 @@ const cam = this.cameras.main;
     bakeAreaTextures(this);
     initBossTextures(this);
 
-    const seed = Math.floor(Math.random() * 1_000_000_000);
+    const seed = this.netWorld ? net.worldSeed : Math.floor(Math.random() * 1_000_000_000);
     this.layout = generateArea(seed);
     const L = this.layout;
     const t = WALL_THICKNESS;
@@ -203,12 +208,13 @@ const cam = this.cameras.main;
     this.returnGate = new AreaGate(this, 'return', L.returnGate.x, L.returnGate.y, false);
     this.exitGate = new AreaGate(this, 'next', L.exitGate.x, L.exitGate.y, true);
 
+    const lootRng = this.rngFor(0x1007);
     for (const spot of L.lootSpots) {
       for (let i = 0; i < GROUND_LOOT_PER_SPOT; i++) {
-        const a = (i / GROUND_LOOT_PER_SPOT) * Math.PI * 2 + Math.random() * 0.6;
+        const a = (i / GROUND_LOOT_PER_SPOT) * Math.PI * 2 + lootRng() * 0.6;
         const ix = spot.x + Math.cos(a) * 32;
         const iy = spot.y + Math.sin(a) * 32;
-        this.items.push(new DroppedItem(this, ix, iy, rollGroundLoot(Math.random, this.scaling.rareBonus), 'ground'));
+        this.items.push(new DroppedItem(this, ix, iy, rollGroundLoot(lootRng, this.scaling.rareBonus), 'ground'));
       }
     }
 
@@ -241,8 +247,8 @@ const cam = this.cameras.main;
     this.lastHpForChannel = this.actor.hp;
 
     this.bossAliveTracker.value = 0;
-    const bossCount = rollBossCount(this.areaIndex);
-    this.areaBosses = spawnAreaBosses(this, L, bossCount, bossHooks, Math.random);
+    const bossCount = this.seededCall(0xb055, () => rollBossCount(this.areaIndex));
+    this.areaBosses = spawnAreaBosses(this, L, bossCount, bossHooks, this.rngFor(0xb056));
     this.bossAliveTracker.value = countAliveBosses(this.areaBosses);
     for (const s of this.areaBosses) {
       s.boss.def.hp = Math.round(s.boss.def.hp * this.scaling.hpMult);
@@ -252,8 +258,9 @@ const cam = this.cameras.main;
     }
 
     // ---------- จุดฟื้นเลือดสุ่ม + ตัวแทะเฝ้า ----------
-    this.healShrines = spawnHealShrines(this, L, Math.random);
-    const guardPoints = shrineGuardPoints(this.healShrines, Math.random);
+    const shrineRng = this.rngFor(0x5412);
+    this.healShrines = spawnHealShrines(this, L, shrineRng);
+    const guardPoints = shrineGuardPoints(this.healShrines, shrineRng);
 
     const minionHooks: MinionHooks = {
       onHitPlayer: (damage, fx, fy) => {
@@ -263,7 +270,7 @@ const cam = this.cameras.main;
       playerAlive: () => !this.actor.isDead && !this.actor.isVictory,
       playerPos: () => ({ x: this.actor.x, y: this.actor.y })
     };
-    this.areaMinions = spawnAreaMinions(this, L, this.areaBosses, minionHooks, Math.random, guardPoints);
+    this.areaMinions = spawnAreaMinions(this, L, this.areaBosses, minionHooks, this.rngFor(0x3a11), guardPoints);
     for (const m of this.areaMinions) {
       m.collider = this.physics.add.collider(this.actor.sprite, m.minion.sprite);
     }
@@ -309,7 +316,7 @@ const cam = this.cameras.main;
     }).setOrigin(0.5).setDepth(DEPTH.HUD).setScrollFactor(0).setVisible(false);
 
     const info = DEV_TOOLS
-      ? `${this.scaling.label} · แอเรีย ${this.areaIndex} · บอส ${bossCount} · แทะ ${this.areaMinions.length} · จุดฟื้น ${this.healShrines.length} · HP ${this.actor.hp}/${this.actor.character.maxHP} · B ถุง · N ใหม่ · G ของ · K ตาย`
+      ? `${this.scaling.label} · แอเรีย ${this.areaIndex} · บอส ${bossCount} · แทะ ${this.areaMinions.length} · จุดฟื้น ${this.healShrines.length} · HP ${this.actor.hp}/${this.actor.character.maxHP} · sig ${this.worldSig()} · B ถุง · N ใหม่ · G ของ · K ตาย`
       : `${this.scaling.label} · แอเรีย ${L.cols * L.rows} แผ่น · B เปิดถุง`;
     this.add.text(GAME_WIDTH - 12, GAME_HEIGHT - 10, info, {
       fontFamily: '"Noto Sans Thai", monospace', fontSize: '11px',
@@ -354,12 +361,17 @@ const cam = this.cameras.main;
     this.sys.game.canvas.addEventListener('click', this.focusCanvas);
     // P3c: ฝุ่นกระดาษลอย
     this.dust = new AmbientDust(this, 35);
+    if (this.netWorld) this.netGhosts = new NetGhosts(this, this.actor);
     sfx.startAmbient();
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.sys.game.canvas.removeEventListener('click', this.focusCanvas);
       sfx.stopAmbient();
       if (this.minimap) { this.minimap.destroy(); this.minimap = null; }
       if (this.menu) this.menu.destroy(); // ปล่อยธงซ่อนปุ่มสัมผัส
+      if (this.netGhosts) {
+        this.netGhosts.destroy();
+        this.netGhosts = null;
+      }
     });
   }
 
@@ -371,6 +383,7 @@ const cam = this.cameras.main;
     }
 
     this.actor.update(delta);
+    this.netGhosts?.update(this.time.now, delta);
     this.dust.update(delta);
     this.updateAudio(delta);
     for (const s of this.areaBosses) {
@@ -414,7 +427,10 @@ const cam = this.cameras.main;
     if (this.minimap) this.minimap.update(delta, this.time.now);
 
     if (this.actor.isDead || this.actor.isVictory) {
-      if (pressed(this.keyRestart, 'R')) this.scene.start('BaseScene');
+      if (pressed(this.keyRestart, 'R')) {
+        net.endGame(); // host รีเซ็ตสถานะเริ่มเกม (client เรียกไม่มีผล)
+        this.scene.start('BaseScene');
+      }
       return;
     }
 
@@ -785,6 +801,10 @@ const cam = this.cameras.main;
   }
 
   private beginAreaTransition(): void {
+    if (this.netWorld) {
+      showDamage(this, this.actor.x, this.actor.y - 50, 'แอเรียถัดไปยังไม่เปิดในโหมดออนไลน์', '#bbbbbb', 1400);
+      return;
+    }
     if (this.isTransitioning) return;
     this.isTransitioning = true;
     // ฝากเลือดไว้ให้แมพถัดไป — ข้ามแมพไม่ฟื้นตามกติกาใหม่
@@ -914,6 +934,37 @@ const cam = this.cameras.main;
     const z: number = end ? DEPTH.OVERLAY_TEXT + 10 : DEPTH.HUD + 2;
     this.actionBtn.setDepth(z).setStrokeStyle(3, end ? 0x7dff9b : 0xffd166).setVisible(true);
     this.actionLabel.setDepth(z + 1).setText(label).setVisible(true);
+  }
+  /** ตัวสุ่มสำหรับสร้างเนื้อหาแมพ: ออนไลน์ = seed เดียวกันทุกเครื่อง · เล่นคนเดียว = สุ่มปกติเหมือนเดิม */
+  private rngFor(salt: number): () => number {
+    return this.netWorld ? makeRng(this.layout.seed ^ salt) : Math.random;
+  }
+
+  /** เรียกฟังก์ชันที่ใช้ Math.random ตรง ๆ ด้วยตัวสุ่มที่ล็อก seed ชั่วคราว (คืนค่าเดิมเสมอ) */
+  private seededCall<T>(salt: number, fn: () => T): T {
+    if (!this.netWorld) return fn();
+    const real = Math.random;
+    Math.random = makeRng(this.layout.seed ^ salt);
+    try {
+      return fn();
+    } finally {
+      Math.random = real;
+    }
+  }
+
+  /** ลายนิ้วมือของเนื้อหาแมพ (ตำแหน่งบอส/ตัวแทะ/ของ + ชื่อของ) — สองเครื่องต้องได้เลขเดียวกัน */
+  private worldSig(): string {
+    let h = 0;
+    const add = (x: number, y: number) => {
+      h = (h * 31 + Math.round(x) * 7 + Math.round(y)) % 1000003;
+    };
+    for (const s of this.areaBosses) add(s.x, s.y);
+    for (const m of this.areaMinions) add(m.minion.sprite.x, m.minion.sprite.y);
+    for (const it of this.items) {
+      add(it.sprite.x, it.sprite.y);
+      for (const ch of it.loot.name) h = (h * 31 + ch.charCodeAt(0)) % 1000003;
+    }
+    return `${h}/${this.healShrines.length}`;
   }
   private unlockNextGate(): void {
     if (this.nextGateUnlocked) return;
