@@ -8,7 +8,7 @@ import { RemotePlayer, type GhostState } from '../actors/RemotePlayer';
 import type { PlayerActor } from '../actors/PlayerActor';
 import type { CharacterId } from '../data/characters';
 import { net } from './NetManager';
-import { setNetFxSink, playRemoteFx } from './netFx';
+import { setNetFxSink, playRemoteFx, remoteSfxText } from './netFx';
 
 const SEND_EVERY_MS = 50; // 20 ครั้งต่อวินาที
 const STALE_MS = 3000; // เงียบเกินนี้ = ถอดตัวผี
@@ -274,7 +274,7 @@ export class NetGhosts {
   // ภายใน
   // ---------------------------------------------------------------
   statsText(): string {
-    return `ฮิตส่ง ${this.sentHits} · ฮิตรับ ${this.recvHits} · fx ส่ง ${this.sentFx} · fx รับ ${this.recvFx}`;
+    return `ฮิตส่ง ${this.sentHits} · ฮิตรับ ${this.recvHits} · fx ส่ง ${this.sentFx} · fx รับ ${this.recvFx}\n${remoteSfxText()}`;
   }
 
   private nameOf(id: string): string {

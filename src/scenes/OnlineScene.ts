@@ -85,7 +85,13 @@ export class OnlineScene extends Phaser.Scene {
     const now = this.time.now;
     if (now - this.diagAt >= DIAG_EVERY_MS) {
       this.diagAt = now;
-      this.diag.setText(net.role ? net.panelLines().join('\n') : '');
+      let raw = 'ไม่มี';
+      try {
+        raw = localStorage.getItem('arena_lastroom') ?? 'ไม่มี';
+      } catch (_e) {
+        raw = 'อ่านไม่ได้';
+      }
+      this.diag.setText(net.role ? net.panelLines().join('\n') : `จำห้อง: ${raw}`);
     }
   }
 
@@ -132,6 +138,13 @@ export class OnlineScene extends Phaser.Scene {
       this.joinCode = '';
       sfx.open();
     }, 'ใส่รหัสที่เพื่อนให้');
+    const last = net.getLastRoom();
+    if (last) {
+      this.btn(cx, 420, 420, 64, `กลับห้องล่าสุด ${last.code}`, BASE_COLOR.gold, true, 22, () => {
+        net.rejoin();
+        sfx.pickup();
+      }, last.role === 'host' ? 'สร้างห้องรหัสเดิมอีกครั้ง' : 'เข้าห้องเดิมอีกครั้ง');
+    }
     this.btn(cx, 520, 260, 48, '← กลับฐาน', BASE_COLOR.paper, true, 18, () => this.goBack());
   }
 
@@ -180,6 +193,13 @@ export class OnlineScene extends Phaser.Scene {
     const cx = GAME_WIDTH / 2;
     this.txt(cx, 230, net.lastError || 'เชื่อมต่อไม่สำเร็จ', 26, '#ff9a8a', 0.5, true);
     this.txt(cx, 272, 'ดูรายละเอียดการต่อได้ที่ข้อความมุมซ้ายบน', 13, '#a89f8c');
+    const last = net.getLastRoom();
+    if (last) {
+      this.btn(cx, 330, 320, 56, `ต่อกลับห้อง ${last.code}`, BASE_COLOR.green, true, 22, () => {
+        net.rejoin();
+        sfx.pickup();
+      });
+    }
     this.btn(cx, 400, 260, 56, 'กลับหน้าแรก', BASE_COLOR.gold, true, 22, () => this.leaveRoom());
   }
 

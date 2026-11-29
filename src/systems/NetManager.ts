@@ -11,7 +11,18 @@ const PING_EVERY_MS = 1000;
 const TYPE_EVERY_MS = 3000;
 const RTT_KEEP = 300;
 const SILENCE_SHOW_MS = 3000;
+const LAST_ROOM_KEY = 'arena_lastroom';
+const LAST_ROOM_TTL_MS = 3 * 60 * 60 * 1000; // จำห้องล่าสุดไว้ 3 ชั่วโมง
+const REJOIN_HOST_TRIES = 6; // host ต่อกลับรหัสเดิมซ้ำกี่ครั้ง
+const REJOIN_HOST_GAP_MS = 2000;
+const RETURN_CHECK_MS = 2500; // กลับมาเห็นหน้าแล้วรอกี่ ms ค่อยตรวจว่าหลุดไหม
+const RETURN_QUIET_MS = 4000; // เงียบเกินนี้หลังกลับมา = ถือว่าหลุด
 
+export interface LastRoom {
+  code: string;
+  role: 'host' | 'client';
+  at: number;
+}
 export type NetStatus = 'idle' | 'connecting' | 'online' | 'failed';
 export type NetRole = 'host' | 'client' | null;
 
@@ -68,7 +79,14 @@ export class NetManager {
   private connectTimer: any = null;
   /** เลขรอบการต่อ — handler ของรอบเก่าที่ยิงมาหลังออกห้องจะถูกทิ้ง */
   private session: number = 0;
+  /** ตัวกันจอดับ (Screen Wake Lock) — ไม่รองรับก็ข้าม */
+  private wake: any = null;
 
+  constructor() {
+    try {
+      document.addEventListener('visibilitychange', () => this.onVisibility());
+    } catch (_e) { /* ปล่อยผ่าน */ }
+  }
   /** จำนวนผู้เล่นในห้อง (รวมเรา) — 0 ถ้าไม่ได้อยู่ในห้อง */
   playerCount(): number {
     return this.role ? 1 + this.conns.size : 0;
@@ -81,6 +99,102 @@ export class NetManager {
     return out;
   }
 
+  // ---------------------------------------------------------------
+  // จำห้องล่าสุด / ต่อกลับ
+  // ---------------------------------------------------------------
+  /** ห้องล่าสุดที่เคยต่อสำเร็จ (หมดอายุเอง) — ปุ่ม "ออกห้อง" ไม่ลบค่านี้ */
+  getLastRoom(): LastRoom | null {
+    try {
+      const raw = localStorage.getItem(LAST_ROOM_KEY);
+      if (!raw) return null;
+      const v = JSON.parse(raw);
+      if (!v || typeof v.code !== 'string' || !/^[0-9]{4}$/.test(v.code)) return null;
+      if (v.role !== 'host' && v.role !== 'client') return null;
+      if (typeof v.at !== 'number' || Date.now() - v.at > LAST_ROOM_TTL_MS) return null;
+      return { code: v.code, role: v.role, at: v.at };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /** ต่อกลับห้องล่าสุด: client เข้ารหัสเดิม · host สร้างห้องรหัสเดิมซ้ำ — คืน false ถ้าไม่มีห้องให้จำ */
+  rejoin(): boolean {
+    const last = this.getLastRoom();
+    if (!last) return false;
+    if (this.role) this.leave();
+    if (last.role === 'host') this.rejoinHost(last.code, 0);
+    else this.joinRoom(last.code);
+    return true;
+  }
+
+  private saveLast() {
+    if (!this.role || !this.roomCode) return;
+    try {
+      localStorage.setItem(LAST_ROOM_KEY, JSON.stringify({ code: this.roomCode, role: this.role, at: Date.now() }));
+    } catch (_e) { /* ปล่อยผ่าน */ }
+  }
+
+  /** host ต่อกลับรหัสเดิม — เซิร์ฟเวอร์จับคู่อาจยังถือรหัสเดิมอยู่ จึงลองซ้ำเป็นระยะ */
+  private rejoinHost(code: string, retry: number) {
+    this.role = 'host';
+    this.status = 'connecting';
+    this.lastError = '';
+    this.started = false;
+    this.roomCode = code;
+    this.openPeer(ROOM_PREFIX + code, (e: any) => {
+      if (e.type === 'unavailable-id' && retry < REJOIN_HOST_TRIES) {
+        const s = this.session;
+        this.destroyPeerOnly();
+        setTimeout(() => {
+          if (s !== this.session || this.role !== 'host') return;
+          this.rejoinHost(code, retry + 1);
+        }, REJOIN_HOST_GAP_MS);
+        return true;
+      }
+      return false;
+    });
+  }
+
+  private needRejoin(): boolean {
+    if (this.status === 'failed') return !this.lastError.includes('ห้องเต็ม');
+    if (this.role === 'client') {
+      if (this.openPeerIds().length === 0) return true;
+      const now = performance.now();
+      for (const st of this.stats.values()) {
+        if (now - st.lastRecvAt > RETURN_QUIET_MS) return true;
+      }
+    }
+    return false;
+  }
+
+  /** กลับมาเห็นหน้าจอ: ขอกันจอดับใหม่ + รอแป๊บแล้วตรวจว่าหลุดไหม ถ้าหลุดต่อกลับเอง */
+  private onVisibility() {
+    if (document.hidden || !this.role) return;
+    this.askWake();
+    const s = this.session;
+    setTimeout(() => {
+      if (s !== this.session || !this.role || this.status === 'connecting') return;
+      if (!this.needRejoin()) return;
+      this.notice(`ต่อกลับห้อง ${this.roomCode}…`);
+      this.rejoin();
+    }, RETURN_CHECK_MS);
+  }
+
+  private async askWake() {
+    try {
+      const nav: any = navigator;
+      if (!nav.wakeLock || !this.role) return;
+      if (this.wake && !this.wake.released) return;
+      this.wake = await nav.wakeLock.request('screen');
+    } catch (_e) { /* ไม่รองรับหรือถูกปฏิเสธ — ข้าม */ }
+  }
+
+  private dropWake() {
+    try {
+      if (this.wake) this.wake.release();
+    } catch (_e) { /* ปล่อยผ่าน */ }
+    this.wake = null;
+  }
   // ---------------------------------------------------------------
   // สร้างห้อง / เข้าห้อง / เริ่ม / ออก
   // ---------------------------------------------------------------
@@ -129,6 +243,7 @@ export class NetManager {
     this.sendRoom();
   }
   leave() {
+    this.dropWake();
     this.session++;
     this.clearTimers();
     for (const c of this.conns.values()) {
@@ -236,6 +351,7 @@ export class NetManager {
       if (onError && onError(e)) return;
       this.status = 'failed';
       if (e.type === 'peer-unavailable') this.lastError = `ไม่พบห้อง ${this.roomCode}`;
+      else if (e.type === 'unavailable-id') this.lastError = 'รหัสห้องนี้ยังถูกจองอยู่ ลองใหม่อีกครั้ง';
       else if (e.type === 'network' || e.type === 'server-error' || e.type === 'socket-error') this.lastError = 'ติดต่อเซิร์ฟเวอร์จับคู่ไม่ได้';
       else this.lastError = `ข้อผิดพลาด ${e.type}`;
       this.notice(this.lastError);
@@ -264,6 +380,8 @@ export class NetManager {
   private onPeerOpen(s: number) {
     if (this.role === 'host') {
       this.status = 'online';
+      this.saveLast();
+      this.askWake();
       this.sendRoom();
       this.startTimers();
     } else {
@@ -322,6 +440,10 @@ export class NetManager {
       if (s !== this.session) return;
       this.conns.set(conn.peer, conn);
       this.status = 'online';
+      if (this.role === 'client') {
+        this.saveLast();
+        this.askWake();
+      }
       st.lastRecvAt = performance.now();
       if (this.connectTimer) {
         clearTimeout(this.connectTimer);

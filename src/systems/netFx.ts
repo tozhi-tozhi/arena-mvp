@@ -296,11 +296,17 @@ export function afterimageFx(
 // ---------------------------------------------------------------
 const SFX_GAP_MS = 60;
 const lastRemoteSfx: Record<string, number> = {};
-
+let sfxGot = 0;
+let sfxPlayed = 0;
+/** ไว้แสดงในแผง: รับเหตุการณ์เสียงกี่ครั้ง / เล่นจริงกี่ครั้ง / สถานะระบบเสียง */
+export function remoteSfxText(): string {
+  return `เสียงเพื่อน รับ ${sfxGot} · เล่น ${sfxPlayed} · ctx ${realSfx.state()}`;
+}
 function playRemoteSfx(name: 'swing' | 'dash' | 'hit') {
   const t = performance.now();
   if (t - (lastRemoteSfx[name] ?? -1000) < SFX_GAP_MS) return;
   lastRemoteSfx[name] = t;
+  sfxPlayed++;
   realSfx.remote(name);
 }
 
@@ -403,6 +409,7 @@ export function playRemoteFx(scene: Phaser.Scene, e: any, ghost?: { sprite: { x:
       );
       break;
           case 'sn':
+      sfxGot++;
       if (e.n === 'swing' || e.n === 'dash' || e.n === 'hit') playRemoteSfx(e.n);
       break;
   }

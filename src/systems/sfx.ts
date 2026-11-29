@@ -18,6 +18,7 @@ const HEART_VOL = 1;       // หัวใจเต้น
 const TENSION_VOL = 0.05;  // เสียงทุ้มตึงเครียดตอนสู้บอส
 // ตัวคูณความดังชั่วคราว — ใช้ตอนเล่นเสียงของท่าเพื่อน (ตั้งแล้วคืนค่าในจังหวะเดียว)
 let volMul = 1;
+const REMOTE_VOL = 0.8; // ชั่วคราวระหว่างวัด (ค่าเดิม 0.45)
 function getCtx(): AudioContext | null {
   if (muted) return null;
   if (!ctx) {
@@ -339,10 +340,11 @@ export const sfx = {
 
   /** ปลุก AudioContext ตอนแตะจอครั้งแรก (มือถือ/iOS ต้องมีท่าทางผู้ใช้ก่อนถึงจะมีเสียง) */
   unlock: () => { getCtx(); },
-
+  /** สถานะ AudioContext ไว้ดูในแผงวินิจฉัย */
+  state: (): string => (ctx ? ctx.state : 'ยังไม่สร้าง'),
   /** เล่นเสียงท่าของเพื่อน — เบากว่าของเรา · รับเฉพาะชื่อที่ซิงก์ */
   remote: (name: 'swing' | 'dash' | 'hit') => {
-    volMul = 0.45;
+    volMul = REMOTE_VOL;
     try {
       if (name === 'swing') swing();
       else if (name === 'dash') dash();
