@@ -46,6 +46,9 @@ export class NetGhosts {
   private entries = new Map<string, Entry>();
   private ghosts = new Map<string, RemotePlayer>();
   private lastSendAt: number = -1;
+  /** ชื่อฉากที่เราอยู่ ส่งไปกับสถานะ */
+  private tag: string;
+  private readyFlag: boolean = false;
   /** บวกเข้า clipSeq กันเลขซ้ำตอนฉากถูกสร้างใหม่ (ตัวผีจะเริ่มคลิปใหม่เสมอเมื่อเลขเปลี่ยน) */
   private seqBase: number = Math.floor(Math.random() * 1000000);
 
@@ -73,7 +76,8 @@ export class NetGhosts {
   sentFx = 0;
   recvFx = 0;
 
-  constructor(scene: Phaser.Scene, actor: PlayerActor) {
+  constructor(scene: Phaser.Scene, actor: PlayerActor, tag: string = 'train') {
+    this.tag = tag;
     this.scene = scene;
     this.actor = actor;
     net.onMessage = (fromId, m) => this.onMessage(fromId, m);
@@ -107,6 +111,14 @@ export class NetGhosts {
         continue;
       }
       let g = this.ghosts.get(id);
+      // อยู่คนละฉาก (เขาอยู่ฐาน เราอยู่ห้องฝึก) = ไม่โชว์ตัวผี
+      if (e.s.sc && e.s.sc !== this.tag) {
+        if (g) {
+          g.destroy();
+          this.ghosts.delete(id);
+        }
+        continue;
+      }
       if (g && g.character.id !== e.char) {
         g.destroy();
         this.ghosts.delete(id);
@@ -146,7 +158,9 @@ export class NetGhosts {
       clipSeq: this.seqBase + c.seq,
       age: has ? Math.max(0, now - c.lastStartAt) : 0,
       // ตัวละครที่ยังไม่มีคลิป (ลูมิ): ส่งชื่อภาพที่สไปรต์โชว์อยู่ตอนนี้ ตัวผีโชว์ตาม
-      tex: c.ready ? undefined : this.actor.sprite.texture.key
+      tex: c.ready ? undefined : this.actor.sprite.texture.key,
+      sc: this.tag,
+      ready: this.readyFlag
     };
   }
 
@@ -267,12 +281,31 @@ export class NetGhosts {
       this.relayFx.push({ e: f, at: now, from });
       if (this.relayFx.length > FX_RELAY_MAX) this.relayFx.shift();
     }
+    const fromSc = this.entries.get(from)?.s.sc;
+    if (fromSc && fromSc !== this.tag) return; // คนละฉาก ไม่เล่นภาพ/เสียง
     playRemoteFx(this.scene, f, this.ghosts.get(from));
   }
 
   // ---------------------------------------------------------------
   // ภายใน
   // ---------------------------------------------------------------
+  /** ฉากเรียกทุกเฟรม: เรายืนในวงพร้อมหรือไม่ */
+  setReady(b: boolean) {
+    this.readyFlag = b;
+  }
+
+  /** host ใช้ดู: เพื่อนในห้องกี่คน (ไม่รวมเรา) และกี่คนยืนพร้อมในฉากเดียวกับเรา */
+  readiness(now: number): { ready: number; total: number } {
+    let total = 0;
+    let ready = 0;
+    for (const p of net.roster) {
+      if (p.id === net.myId) continue;
+      total++;
+      const e = this.entries.get(p.id);
+      if (e && now - e.at <= STALE_MS && e.s.sc === this.tag && e.s.ready === true) ready++;
+    }
+    return { ready, total };
+  }
   statsText(): string {
     return `ฮิตส่ง ${this.sentHits} · ฮิตรับ ${this.recvHits} · fx ส่ง ${this.sentFx} · fx รับ ${this.recvFx}\n${remoteSfxText()}`;
   }

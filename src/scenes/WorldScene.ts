@@ -361,7 +361,7 @@ const cam = this.cameras.main;
     this.sys.game.canvas.addEventListener('click', this.focusCanvas);
     // P3c: ฝุ่นกระดาษลอย
     this.dust = new AmbientDust(this, 35);
-    if (this.netWorld) this.netGhosts = new NetGhosts(this, this.actor);
+    if (this.netWorld) this.netGhosts = new NetGhosts(this, this.actor, 'world');
     sfx.startAmbient();
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.sys.game.canvas.removeEventListener('click', this.focusCanvas);

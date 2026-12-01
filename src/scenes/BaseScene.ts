@@ -27,6 +27,9 @@ import { sfx } from '../systems/sfx';
 import { trainingState } from '../systems/trainingState';
 import { controls, pressed, CONTROL_LABEL } from '../systems/Controls';
 import { canFullscreen, toggleFullscreen } from '../systems/screenMode';
+import { loadPixelFx } from '../systems/pixelFx';
+import { NetGhosts } from '../systems/NetGhosts';
+import { net } from '../systems/NetManager';
 
 let saveLoaded = false; // โหลดเซฟแค่ครั้งแรกที่เปิดเกม
 
@@ -84,19 +87,25 @@ export class BaseScene extends Phaser.Scene {
   private keyM!: Phaser.Input.Keyboard.Key;
   private keyEsc!: Phaser.Input.Keyboard.Key;
   private uiCam!: UiCamera;
+  private netGhosts: NetGhosts | null = null;
+  private onlineOpen = false;
 
+  /** เคยเห็น "host เริ่มแล้ว" ไปแล้วไหม — ตามพา client เฉพาะตอนเปลี่ยนจากยังไม่เริ่มเป็นเริ่ม */
+  private seenStarted = false;
   constructor() { super({ key: 'BaseScene' }); }
 
   preload() {
     PlayerActor.preloadAssets(this);
+    loadPixelFx(this); // เอฟเฟกต์ท่าของเพื่อนที่เห็นในฐาน
   }
-
   create() {
     ensureItemIcons(this);
     bakeBaseTextures(this);
     if (!saveLoaded) { loadGame(); saveLoaded = true; }
 
     this.starting = false;
+    this.onlineOpen = false;
+    try { (this.input.keyboard as any).enabled = true; } catch (_e) { /* ปล่อยผ่าน */ }
     trainingState.loadoutReturn = ''; // เข้าฐานแล้ว Loadout ต้องกลับฐานตามปกติ ไม่ใช่ห้องฝึก
     this.nearId = '';
     this.nearSpot = null;
@@ -127,7 +136,8 @@ export class BaseScene extends Phaser.Scene {
       onDeathShown: () => {},
       suppressKeyCombat: true
     }, profiles.local);
-
+    this.netGhosts = new NetGhosts(this, this.actor, 'base');
+    this.seenStarted = net.started; // กลับจากทริปตอนสถานะยังเป็น "เริ่มแล้ว" = ไม่เด้งกลับเข้าไปอีก
     const cam = this.cameras.main;
     cam.setBounds(0, 0, BASE.width, BASE.height);
     cam.startFollow(this.actor.sprite, true, 0.08, 0.08);
@@ -152,6 +162,7 @@ export class BaseScene extends Phaser.Scene {
       if (this.dust) { this.dust.destroy(); this.dust = null; }
       if (this.logbook) { this.logbook.destroy(); this.logbook = null; }
       if (this.menu) this.menu.destroy(); // ปล่อยธงบล็อกจอยสัมผัส
+      if (this.netGhosts) { this.netGhosts.destroy(); this.netGhosts = null; }
     });
 
     this.renderHUD();
@@ -326,7 +337,7 @@ export class BaseScene extends Phaser.Scene {
       case 'forge': return () => this.openScene('UpgradeScene');
       case 'chest': return () => this.openScene('BagScene');
       case 'desk': return () => this.openLogbook();
-      case 'gate': return () => this.startWorld();
+      case 'gate': return () => this.tryStartHunt();
       case 'dummy': return () => this.startHunt();
     }
   }
@@ -336,7 +347,7 @@ export class BaseScene extends Phaser.Scene {
   // =====================================================
   private bindKeys() {
     const kb = this.input.keyboard as any;
-    kb.on('keydown-T', () => this.startWorld());
+    kb.on('keydown-T', () => this.tryStartHunt());
     kb.on('keydown-F', () => this.openScene('UpgradeScene'));
     kb.on('keydown-B', () => this.openScene('BagScene'));
     kb.on('keydown-L', () => this.openScene('LoadoutScene'));
@@ -381,7 +392,12 @@ export class BaseScene extends Phaser.Scene {
   update(_time: number, delta: number) {
     if (!this.actor) return;
     if (this.dust) this.dust.update(delta);
-
+    // พร้อม = ยืนในวงประตูอยู่ และไม่ได้เปิดเมนู/หน้าต่างใด ๆ
+    this.netGhosts?.setReady(
+      this.nearId === 'gate' && !this.menu.isOpen && !this.onlineOpen && !this.logbook && !this.starting
+    );
+    this.netGhosts?.update(this.time.now, delta); // อยู่ก่อนจุดหยุด เพื่อให้เพื่อนยังเห็นเรา
+    this.pollFollow();
     if (pressed(this.keyM, 'M')) {
       const off = sfx.toggleMute();
       this.showToast(off ? 'ปิดเสียง' : 'เปิดเสียง');
@@ -396,7 +412,7 @@ export class BaseScene extends Phaser.Scene {
     }
 
     // เปิดเมนูอยู่ = หยุดเดิน (ปิดด้วย ESC หรือปุ่ม ✕ ในเมนู)
-    if (this.menu.isOpen) return;
+    if (this.menu.isOpen || this.onlineOpen) return;
 
     this.actor.update(delta);
     if (this.starting) return;
@@ -426,7 +442,8 @@ export class BaseScene extends Phaser.Scene {
         this.actionLabel.setVisible(false);
       }
     }
-
+    // ป้ายที่วงประตูเปลี่ยนตามสถานะห้อง (รอกี่คน / พร้อมออกล่า)
+    if (best && best.def.id === 'gate') this.actionLabel.setText(this.gateLabel());
     // คอมกด E ได้เหมือนปุ่มแอ็กชัน
     if (best && pressed(this.keyE, 'E')) this.useSpot(best);
   }
@@ -464,7 +481,79 @@ export class BaseScene extends Phaser.Scene {
     this.actor.sprite.setVelocity(0);
     this.logbook = new LogbookPanel(this, () => { this.logbook = null; });
   }
+  /** เปิดห้องออนไลน์ทับฐาน — ฐานไม่ถูกทำลาย การต่อเน็ตและตัวผีไม่สะดุด */
+  private openOnline() {
+    if (this.starting || this.logbook || this.menu.isOpen || this.onlineOpen) return;
+    this.onlineOpen = true;
+    this.actor.sprite.setVelocity(0);
+    sfx.open();
+    try { (this.input.keyboard as any).enabled = false; } catch (_e) { /* ปล่อยผ่าน */ }
+    this.scene.launch('OnlineScene', { overlay: true });
+    this.scene.get('OnlineScene').events.once(Phaser.Scenes.Events.SHUTDOWN, () => this.closeOnline());
+  }
 
+  private closeOnline() {
+    this.onlineOpen = false;
+    try { (this.input.keyboard as any).enabled = true; } catch (_e) { /* ฉากอาจปิดไปแล้ว */ }
+  }
+  /** ป้ายปุ่มที่วงประตู: เล่นคนเดียว = ออกสำรวจ · ในห้อง = สถานะความพร้อม */
+  private gateLabel(): string {
+    if (!net.role) return ACTION_NAME.gate;
+    if (net.status !== 'online') return 'หลุดจากห้อง';
+    if (net.role === 'client') return 'พร้อมแล้ว รอ host';
+    if (!this.netGhosts) return ACTION_NAME.gate;
+    const st = this.netGhosts.readiness(this.time.now);
+    if (st.total === 0) return ACTION_NAME.gate;
+    return st.ready >= st.total ? `ออกล่า (${st.total + 1} คน)` : `รอ ${st.total - st.ready} คน…`;
+  }
+
+  /** ออกสำรวจ: ไม่อยู่ในห้อง = ล่าคนเดียว · อยู่ในห้องแต่หลุด = บล็อก · client = รอ host · host = ต้องทุกคนยืนพร้อม */
+  private tryStartHunt() {
+    if (this.starting || this.logbook || this.menu.isOpen || this.onlineOpen) return;
+    if (!net.role) {
+      this.startWorld();
+      return;
+    }
+    if (net.status !== 'online') {
+      this.showToast('หลุดจากห้อง — เปิด ☰ ห้องออนไลน์ เพื่อต่อกลับก่อน');
+      return;
+    }
+    if (net.role === 'client') {
+      this.showToast('รอ host กดออกล่า');
+      return;
+    }
+    const st = this.netGhosts ? this.netGhosts.readiness(this.time.now) : { ready: 0, total: 0 };
+    if (st.total === 0) {
+      this.startWorld(); // อยู่ในห้องคนเดียว = ล่าคนเดียวตามปกติ
+      return;
+    }
+    if (st.ready < st.total) {
+      this.showToast(`รอผู้เล่นอีก ${st.total - st.ready} คน ยืนที่วงประตูก่อน`);
+      return;
+    }
+    net.startGame('world'); // สุ่ม seed แมพ แล้วบอกทุกคน
+    this.startWorld();
+  }
+
+  /** client: host เริ่มแล้ว → พาตัวเองเข้าไปพร้อมกัน (ถ้าเปิดหน้าห้องออนไลน์ค้างอยู่ หน้านั้นพาเอง) */
+  private pollFollow() {
+    if (net.role !== 'client' || net.status !== 'online') {
+      this.seenStarted = net.started;
+      return;
+    }
+    if (!net.started) {
+      this.seenStarted = false;
+      return;
+    }
+    if (this.seenStarted) return;
+    this.seenStarted = true;
+    if (this.onlineOpen || this.starting) return;
+    this.starting = true;
+    saveGame();
+    huntSession.clearBasePos();
+    sfx.whoosh();
+    this.scene.start(net.mode === 'world' ? 'WorldScene' : 'GameScene');
+  }
   private chooseCharacter(id: CharacterId) {
     if (this.starting || this.logbook || this.menu.isOpen || loadout.characterId === id) return;
     this.starting = true;
@@ -486,6 +575,10 @@ export class BaseScene extends Phaser.Scene {
 
   private startHunt() {
     if (this.starting || this.logbook || this.menu.isOpen || !DEV_TOOLS) return;
+    if (net.role === 'client') {
+      this.showToast('รอ host เลือกห้อง');
+      return;
+    }
     this.starting = true;
     saveGame();
     huntSession.clearBasePos();
@@ -497,13 +590,13 @@ export class BaseScene extends Phaser.Scene {
   // =====================================================
   private buildMenu() {
     const items: MenuItem[] = [
-      { label: 'ออกสำรวจ', color: BASE_COLOR.green, onUse: () => this.startWorld() },
+      { label: 'ออกสำรวจ', color: BASE_COLOR.green, onUse: () => this.tryStartHunt() },
       {
         label: 'ห้องออนไลน์',
         sub: ONLINE_READY ? undefined : 'เร็ว ๆ นี้',
         color: BASE_COLOR.violet,
         enabled: ONLINE_READY,
-        onUse: () => this.openScene('OnlineScene')
+        onUse: () => this.openOnline()
       },
       { label: 'แต่งตัวและสกิล', color: BASE_COLOR.violet, onUse: () => this.openScene('LoadoutScene') },
       { label: 'ตีเหล็ก', color: BASE_COLOR.gold, onUse: () => this.openScene('UpgradeScene') },
@@ -535,7 +628,7 @@ export class BaseScene extends Phaser.Scene {
   }
 
   private toggleMenu() {
-    if (this.starting || this.logbook) return;
+    if (this.starting || this.logbook || this.onlineOpen) return;
     if (this.menu.isOpen) {
       this.menu.close();
     } else {
@@ -621,7 +714,7 @@ export class BaseScene extends Phaser.Scene {
   }
 
   private cycleControls() {
-    if (this.starting || this.logbook) return;
+    if (this.starting || this.logbook || this.onlineOpen) return;
     controls.cycle();
     this.menu.refresh();
     sfx.open();

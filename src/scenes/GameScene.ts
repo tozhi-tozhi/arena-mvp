@@ -431,9 +431,9 @@ export class GameScene extends Phaser.Scene {
     trainingState.loadoutReturn = '';
     trainingState.pos = null;
     sfx.whoosh();
-    // ยังต่อเน็ตอยู่ = กลับหน้าห้องออนไลน์ (การต่อค้างไว้) · ไม่ได้ต่อ = กลับฐานตามเดิม
+    // ออกแล้วกลับฐานเสมอ (การต่อเน็ตค้างไว้ ฐานมีตัวผีและห้องออนไลน์ให้เปิดต่อ)
     net.endGame(); // host รีเซ็ตสถานะ "เริ่มแล้ว" (client เรียกไม่มีผล)
-    this.scene.start(net.role ? 'OnlineScene' : 'BaseScene');
+    this.scene.start('BaseScene');
   }
 
   private onPlayerDeath() {

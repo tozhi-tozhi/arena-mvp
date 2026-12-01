@@ -9,7 +9,7 @@ import { UiCamera } from '../systems/UiCamera';
 import { net, NET_MAX_PLAYERS } from '../systems/NetManager';
 import { saveGame } from '../systems/SaveGame';
 import { sfx } from '../systems/sfx';
-
+import { touch } from '../systems/Controls';
 type Mode = 'home' | 'join';
 
 const DIAG_EVERY_MS = 300;
@@ -26,11 +26,18 @@ export class OnlineScene extends Phaser.Scene {
   private toast: Phaser.GameObjects.Text | null = null;
   /** เคยเห็นสถานะ "เริ่มแล้ว" ไปแล้วไหม — ตามพาตัวเองเข้าห้องฝึกเฉพาะตอนเปลี่ยนจากยังไม่เริ่มเป็นเริ่ม */
   private seenStarted: boolean = false;
-
+  /** เปิดทับฐาน (ไม่ใช่ฉากเต็ม) */
+  private overlay: boolean = false;
   constructor() {
     super({ key: 'OnlineScene' });
   }
-
+  init(data?: { overlay?: boolean }) {
+    // overlay จริงต่อเมื่อฐานกำลังทำงานอยู่ข้างล่าง (กันข้อมูลเก่าจากรอบก่อนค้าง แล้วปิดตัวเองจนจอมืด)
+    const baseRunning = (this.scene.manager.getScenes(true) as Phaser.Scene[]).some(
+      (s) => s.sys.settings.key === 'BaseScene'
+    );
+    this.overlay = !!data?.overlay && baseRunning;
+  }
   create() {
     this.uiCam = new UiCamera(this);
     this.cameras.main.setBackgroundColor('#14100a');
@@ -42,7 +49,13 @@ export class OnlineScene extends Phaser.Scene {
     this.leaving = false;
     this.toast = null;
     this.seenStarted = net.started; // กลับมาจากห้องฝึกตอนสถานะยังเป็น "เริ่มแล้ว" = ไม่เด้งกลับเข้าไปทันที
-
+    if (this.overlay) {
+      touch.blockJoy = true; // ซ่อนจอยของฐาน
+      touch.reset();
+      // พื้นรับการแตะ กันแตะทะลุไปโดนปุ่มของฐานที่อยู่ข้างล่าง
+      this.add.rectangle(GAME_WIDTH / 2, GAME_HEIGHT / 2, GAME_WIDTH, GAME_HEIGHT, 0x14100a, 1)
+        .setDepth(DEPTH.HUD - 1).setScrollFactor(0).setInteractive();
+    }
     this.diag = this.add
       .text(16, 84, '', {
         fontFamily: 'monospace',
@@ -64,6 +77,7 @@ export class OnlineScene extends Phaser.Scene {
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       kb.removeAllListeners();
       net.onLog = null;
+      if (this.overlay) touch.blockJoy = false;
     });
 
     this.render();
@@ -91,7 +105,7 @@ export class OnlineScene extends Phaser.Scene {
       } catch (_e) {
         raw = 'อ่านไม่ได้';
       }
-      this.diag.setText(net.role ? net.panelLines().join('\n') : `จำห้อง: ${raw}`);
+      this.diag.setText(`overlay ${this.overlay} · leaving ${this.leaving} · started ${net.started}\n` + (net.role ? net.panelLines().join('\n') : `จำห้อง: ${raw}`));
     }
   }
 
@@ -145,7 +159,7 @@ export class OnlineScene extends Phaser.Scene {
         sfx.pickup();
       }, last.role === 'host' ? 'สร้างห้องรหัสเดิมอีกครั้ง' : 'เข้าห้องเดิมอีกครั้ง');
     }
-    this.btn(cx, 520, 260, 48, '← กลับฐาน', BASE_COLOR.paper, true, 18, () => this.goBack());
+    this.btn(cx, 520, 260, 48, (this.overlay ? '← กลับไปเดินในฐาน' : '← กลับฐาน'), BASE_COLOR.paper, true, 18, () => this.goBack());
   }
 
   // ---------- ใส่รหัส ----------
@@ -237,12 +251,22 @@ export class OnlineScene extends Phaser.Scene {
     }
 
     if (isHost) {
-      this.btn(cx - 170, 455, 320, 60, 'ออกล่า', BASE_COLOR.green, true, 30, () => this.startAsHost('world'), `${net.roster.length} คนในห้อง`);
+      if (this.overlay) {
+        // ออกล่าจากวงประตูในฐาน (ทุกคนต้องยืนพร้อม) ไม่ใช่จากหน้านี้
+        this.btn(cx - 170, 455, 320, 60, 'ออกล่า', BASE_COLOR.green, false, 30, () => undefined, 'ยืนที่วงประตูในฐานแล้วกด');
+      } else {
+        this.btn(cx - 170, 455, 320, 60, 'ออกล่า', BASE_COLOR.green, true, 30, () => this.startAsHost('world'), `${net.roster.length} คนในห้อง`);
+      }
       this.btn(cx + 170, 455, 320, 60, 'ห้องฝึก', BASE_COLOR.blue, true, 26, () => this.startAsHost('training'), 'ทดสอบท่า');
     } else {
       this.btn(cx, 455, 320, 60, 'รอ host เริ่ม…', BASE_COLOR.paper, false, 20, () => undefined);
     }
-    this.btn(cx, 535, 220, 44, 'ออกห้อง', BASE_COLOR.danger, true, 16, () => this.leaveRoom());
+    if (this.overlay) {
+      this.btn(cx - 130, 535, 240, 44, '← เดินในฐานต่อ', BASE_COLOR.gold, true, 16, () => this.goBack());
+      this.btn(cx + 130, 535, 220, 44, 'ออกห้อง', BASE_COLOR.danger, true, 16, () => this.leaveRoom());
+    } else {
+      this.btn(cx, 535, 220, 44, 'ออกห้อง', BASE_COLOR.danger, true, 16, () => this.leaveRoom());
+    }
   }
 
   // =====================================================
@@ -279,9 +303,21 @@ export class OnlineScene extends Phaser.Scene {
     sfx.open();
   }
 
-  /** ESC / ปุ่มกลับ: ใส่รหัส→หน้าแรก · อยู่ในห้อง→ออกห้อง · หน้าแรก→กลับฐาน */
+  /** ESC / ปุ่มกลับ: ทับฐาน→ปิดหน้า (ยังต่อเน็ตอยู่) · ฉากเต็ม: ใส่รหัส→หน้าแรก · อยู่ในห้อง→ออกห้อง · หน้าแรก→กลับฐาน */
   private goBack() {
     if (this.leaving) return;
+    if (this.overlay) {
+      if (!net.role && this.mode === 'join') {
+        this.mode = 'home';
+        this.joinCode = '';
+        sfx.open();
+        return;
+      }
+      this.leaving = true;
+      sfx.open();
+      this.scene.stop(); // ปิดตัวเอง ฐานข้างล่างทำงานต่อ
+      return;
+    }
     if (net.role) {
       this.leaveRoom();
       return;
@@ -298,12 +334,13 @@ export class OnlineScene extends Phaser.Scene {
     this.scene.start('BaseScene');
   }
 
-  /** เข้าห้องฝึกพร้อมกัน (ตอนถึงช่อง E ปุ่มเริ่มจะพาเข้า The World แทน) */
+  /** เข้าห้องฝึก/The World พร้อมกัน — ถ้าเปิดทับฐานต้องปิดฐานก่อน ไม่งั้นฐานค้างซ้อน */
   private goTraining() {
     if (this.leaving) return;
     this.leaving = true;
     saveGame();
     sfx.whoosh();
+    if (this.overlay) this.scene.stop('BaseScene');
     this.scene.start(net.mode === 'world' ? 'WorldScene' : 'GameScene');
   }
 

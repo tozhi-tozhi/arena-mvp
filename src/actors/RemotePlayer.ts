@@ -27,6 +27,10 @@ export interface GhostState {
   age: number;
   /** ภาพที่สไปรต์โชว์อยู่ (เฉพาะตัวละครที่ยังไม่มีคลิป เช่น ลูมิ) */
   tex?: string;
+  /** ฉากที่ผู้ส่งอยู่ ('base' | 'train' | 'world') — ตัวผีโชว์เฉพาะคนที่อยู่ฉากเดียวกัน */
+  sc?: string;
+  /** ยืนในวงประตูสู่โลกอยู่ = พร้อมออกล่า (เฉพาะฉากฐาน) */
+  ready?: boolean;
 }
 
 export class RemotePlayer {
