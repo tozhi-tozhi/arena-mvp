@@ -9,14 +9,14 @@ import { sfx } from '../systems/sfx';
 import { ensureMinionTexture, MINION_TEX } from '../systems/minionTextures';
 
 export interface MinionHooks {
-  onHitPlayer: (damage: number, fromX: number, fromY: number) => void;
+  onHitPlayer: (damage: number, fromX: number, fromY: number, targetId?: string) => void;
   onDeath: (minion: Minion) => void;
   playerAlive: () => boolean;
-  playerPos: () => { x: number; y: number };
+  playerPos: (fromX?: number, fromY?: number) => { x: number; y: number; id?: string };
 }
 
 type State = 'wander' | 'chase' | 'telegraph' | 'lunge' | 'recover' | 'return';
-
+const NET_STATES: State[] = ['wander', 'chase', 'telegraph', 'lunge', 'recover', 'return'];
 export class Minion {
   readonly sprite: any;
   hp: number;
@@ -36,8 +36,19 @@ export class Minion {
   private hitDone: boolean = false;
   private dead: boolean = false;
   private baseScale: number;
+  /** โหมดตาม (ฝั่งเพื่อน): ไม่คิดเอง รับสถานะจาก host แล้วแสดงผล */
+  private follow: boolean = false;
+  private netX: number = 0;
+  private netY: number = 0;
+  private netState: State = 'wander';
+  private netFlip: boolean = false;
+  /** ฝั่งตาม: ฉากตั้งไว้รับเหตุการณ์ "เราตีตัวนี้" เพื่อส่งให้ host */
+  onNetHit: ((damage: number) => void) | null = null;
 
-  constructor(scene: Phaser.Scene, x: number, y: number, hooks: MinionHooks) {
+  constructor(scene: Phaser.Scene, x: number, y: number, hooks: MinionHooks, follow: boolean = false) {
+    this.follow = follow;
+    this.netX = x;
+    this.netY = y;
     this.scene = scene;
     this.hooks = hooks;
     this.hp = MINION.hp;
@@ -48,6 +59,8 @@ export class Minion {
     this.sprite.setScale(this.baseScale);
     this.sprite.setDepth(DEPTH.ENEMY);
     this.sprite.setCollideWorldBounds(true);
+    if (follow) this.sprite.body.setImmovable(true); // ตำแหน่งมาจาก host ไม่ให้ใครผลัก
+
     const diameter = Math.min(this.sprite.width, this.sprite.height) * 0.7;
     this.sprite.body.setCircle(
       diameter / 2,
@@ -82,10 +95,14 @@ export class Minion {
 
   update(delta: number) {
     if (this.dead) return;
+    if (this.follow) {
+      this.updateFollow(delta);
+      return;
+    }
     syncShadow(this.shadow, this.sprite);
     this.drawHpBar();
 
-    const p = this.hooks.playerPos();
+        const p = this.hooks.playerPos(this.sprite.x, this.sprite.y);
     const alive = this.hooks.playerAlive();
     const d = Phaser.Math.Distance.Between(this.sprite.x, this.sprite.y, p.x, p.y);
 
@@ -177,13 +194,13 @@ export class Minion {
   }
 
   // ---------- พุ่งชน (โดนครั้งเดียวต่อการพุ่ง) ----------
-  private tickLunge(delta: number, p: { x: number; y: number }, alive: boolean) {
+  private tickLunge(delta: number, p: { x: number; y: number; id?: string }, alive: boolean) {
     this.timer -= delta;
     if (!this.hitDone && alive) {
       const d = Phaser.Math.Distance.Between(this.sprite.x, this.sprite.y, p.x, p.y);
       if (d <= MINION.hitRadius) {
         this.hitDone = true;
-        this.hooks.onHitPlayer(MINION.damage, this.sprite.x, this.sprite.y);
+                this.hooks.onHitPlayer(MINION.damage, this.sprite.x, this.sprite.y, p.id);
       }
     }
     if (this.timer <= 0) {
@@ -220,6 +237,18 @@ export class Minion {
   // ---------- โดนตี / ตาย ----------
   takeHit(damage: number) {
     if (this.dead) return;
+    if (this.follow) {
+      // เลือดมาจาก host — ฝั่งตามทำแค่ภาพตอบสนอง (ตีจริงรอรอบ E2-1b)
+      this.sprite.setTint(0xffffff).setTintMode(Phaser.TintModes.FILL);
+      this.scene.time.delayedCall(80, () => {
+        if (!this.dead) this.sprite.clearTint();
+      });
+      showDamage(this.scene, this.sprite.x, this.sprite.y - this.sprite.displayHeight / 2, String(damage), '#c9b0ff', 450);
+      this.onNetHit?.(damage);
+
+      burst(this.scene, this.sprite.x, this.sprite.y, 0xe8e0c8, 4, 30, 3);
+      return;
+    }
     this.hp = Math.max(0, this.hp - damage);
     this.sprite.setTint(0xffffff).setTintMode(Phaser.TintModes.FILL);
     this.scene.time.delayedCall(80, () => {
@@ -243,7 +272,57 @@ export class Minion {
     this.hpBar.destroy();
     this.hooks.onDeath(this);
   }
+  /** host: สถานะที่ส่งให้เพื่อน (ค่าย่อ ปัดเศษ) */
+  getNet() {
+    return {
+      x: Math.round(this.sprite.x),
+      y: Math.round(this.sprite.y),
+      s: NET_STATES.indexOf(this.state),
+      f: this.sprite.flipX ? 1 : 0,
+      h: this.hp,
+      lx: Math.round(this.lockX),
+      ly: Math.round(this.lockY),
+      tm: Math.round(Math.max(0, this.timer))
+    };
+  }
 
+  /** ฝั่งตาม: รับสถานะจาก host (ตรวจค่าก่อนใช้ กันข้อมูลเพี้ยน) */
+  applyNet(e: any) {
+    if (!this.follow || this.dead || !e) return;
+    const num = (v: any, d: number): number => (typeof v === 'number' && isFinite(v) ? v : d);
+    this.netX = num(e.x, this.netX);
+    this.netY = num(e.y, this.netY);
+    const si = Math.round(num(e.s, 0));
+    this.netState = NET_STATES[Math.max(0, Math.min(NET_STATES.length - 1, si))];
+    this.netFlip = e.f === 1;
+    this.hp = Math.max(0, Math.min(MINION.hp, num(e.h, this.hp)));
+    this.lockX = num(e.lx, this.lockX);
+    this.lockY = num(e.ly, this.lockY);
+    this.timer = num(e.tm, 0);
+  }
+
+  private updateFollow(delta: number) {
+    const k = 1 - Math.exp(-delta / 90);
+    this.sprite.x += (this.netX - this.sprite.x) * k;
+    this.sprite.y += (this.netY - this.sprite.y) * k;
+    this.sprite.setFlipX(this.netFlip);
+    syncShadow(this.shadow, this.sprite);
+    this.drawHpBar();
+
+    // วงเตือนก่อนพุ่ง: วาดจากจุดล็อกที่ host ส่งมา · เวลาที่เหลือนับลดเองระหว่างรอแพ็กเก็ตถัดไป
+    const g = this.gfx;
+    g.clear();
+    if (this.netState === 'telegraph') {
+      this.timer = Math.max(0, this.timer - delta);
+      const p = Phaser.Math.Clamp(1 - this.timer / MINION.telegraphMs, 0, 1);
+      g.fillStyle(0xff5a3a, 0.1 + 0.2 * p);
+      g.fillCircle(this.lockX, this.lockY, MINION.hitRadius);
+      g.lineStyle(2, 0xff5a3a, 0.9);
+      g.strokeCircle(this.lockX, this.lockY, MINION.hitRadius);
+      g.fillStyle(0xff5a3a, 0.3);
+      g.fillCircle(this.lockX, this.lockY, MINION.hitRadius * p);
+    }
+  }
   /** ล้างทิ้งตอนเปลี่ยนแอเรีย — ไม่ดรอปของ ไม่เรียก onDeath */
   destroy() {
     if (this.dead) return;

@@ -62,6 +62,9 @@ export class NetGhosts {
   private seen = new Map<string, number>();
   /** ฉากตั้งไว้รับฮิตของเพื่อน: i = ลำดับหุ่น · dmg = ดาเมจ · from = id ผู้ตี */
   onRemoteHit: ((i: number, dmg: number, from: string) => void) | null = null;
+  /** ตัวซิงก์โลกตั้งไว้รับข้อความ ents จาก host */
+  onEnts: ((m: any) => void) | null = null;
+
   /** ตัวนับสำหรับแผงวินิจฉัย: ฮิตที่เราส่ง / ฮิตของเพื่อนที่รับ */
   sentHits = 0;
   recvHits = 0;
@@ -83,7 +86,12 @@ export class NetGhosts {
     net.onMessage = (fromId, m) => this.onMessage(fromId, m);
     setNetFxSink((e) => this.recordFx(e));
   }
-
+  /** ตำแหน่งผู้เล่นคนอื่นที่เห็นอยู่ในฉากนี้ (host ใช้ให้ตัวแทะเล็ง) */
+  peers(): { id: string; x: number; y: number }[] {
+    const out: { id: string; x: number; y: number }[] = [];
+    for (const [id, g] of this.ghosts) out.push({ id, x: g.x, y: g.y });
+    return out;
+  }
   /** จำนวนตัวผีจากเน็ตที่แสดงอยู่ */
   count(): number {
     return this.ghosts.size;
@@ -140,6 +148,7 @@ export class NetGhosts {
     net.onMessage = null;
     setNetFxSink(null);
     this.onRemoteHit = null;
+    this.onEnts = null;
     this.clearAll();
   }
 
@@ -222,6 +231,10 @@ export class NetGhosts {
   // ---------------------------------------------------------------
   private onMessage(fromId: string, m: any) {
     const now = this.scene.time.now;
+    if (m.t === 'ents') {
+      if (net.role === 'client' && this.onEnts) this.onEnts(m);
+      return;
+    }
     if (m.t === 'state' && net.role === 'host') {
       this.take(fromId, m.char, m.ts, m.s, now);
       if (Array.isArray(m.hits)) {

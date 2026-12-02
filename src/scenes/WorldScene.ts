@@ -7,6 +7,7 @@ import { TILE_SIZE, GROUND_LOOT_PER_SPOT } from '../data/world';
 import { generateArea, makeRng, type AreaLayout } from '../systems/AreaGenerator';
 import { net } from '../systems/NetManager';
 import { NetGhosts } from '../systems/NetGhosts';
+import { NetWorldSync } from '../systems/NetWorldSync';
 import { bakeAreaTextures, tileKey, propKey } from '../systems/areaTextures';
 import { UiCamera } from '../systems/UiCamera';
 import { PlayerActor } from '../actors/PlayerActor';
@@ -66,6 +67,7 @@ export class WorldScene extends Phaser.Scene {
   private tripEnded = false;
   private netWorld = false; // ออกล่าออนไลน์: แมพ seed เดียวกับ host
   private netGhosts: NetGhosts | null = null;
+  private netSync: NetWorldSync | null = null;
   private items: DroppedItem[] = [];
   private pouchText!: Phaser.GameObjects.Text;
   private lastPouchLabel = '';
@@ -263,14 +265,21 @@ const cam = this.cameras.main;
     const guardPoints = shrineGuardPoints(this.healShrines, shrineRng);
 
     const minionHooks: MinionHooks = {
-      onHitPlayer: (damage, fx, fy) => {
-        this.actor.takeDamage(damage, fx, fy);
+      onHitPlayer: (damage, fx, fy, targetId) => {
+        // เป้าเป็นเพื่อน = ส่งดาเมจไปให้เครื่องเขารับเอง · เป้าเป็นเรา = รับตรง ๆ
+        if (targetId && this.netSync) this.netSync.sendDamage(targetId, damage, fx, fy);
+        else this.actor.takeDamage(damage, fx, fy);
       },
       onDeath: (m: Minion) => this.onMinionDeath(m),
-      playerAlive: () => !this.actor.isDead && !this.actor.isVictory,
-      playerPos: () => ({ x: this.actor.x, y: this.actor.y })
+      playerAlive: () =>
+        (!this.actor.isDead && !this.actor.isVictory) || (this.netGhosts ? this.netGhosts.peers().length > 0 : false),
+      playerPos: (fx?: number, fy?: number) => this.nearestPlayer(fx, fy)
     };
-    this.areaMinions = spawnAreaMinions(this, L, this.areaBosses, minionHooks, this.rngFor(0x3a11), guardPoints);
+    // ฝั่งเพื่อน (client) สร้างตัวแทะแบบ "ตาม" — host เป็นคนคิด
+    this.areaMinions = spawnAreaMinions(
+      this, L, this.areaBosses, minionHooks, this.rngFor(0x3a11), guardPoints,
+      this.netWorld && net.role === 'client'
+    );
     for (const m of this.areaMinions) {
       m.collider = this.physics.add.collider(this.actor.sprite, m.minion.sprite);
     }
@@ -362,6 +371,12 @@ const cam = this.cameras.main;
     // P3c: ฝุ่นกระดาษลอย
     this.dust = new AmbientDust(this, 35);
     if (this.netWorld) this.netGhosts = new NetGhosts(this, this.actor, 'world');
+        if (this.netWorld) {
+      const sync = new NetWorldSync(this, () => this.areaMinions);
+      sync.onDamage = (amount, fx, fy) => this.actor.takeDamage(amount, fx, fy); // ตัวแทะของ host ตีเราโดน
+      this.netSync = sync;
+    }
+
     sfx.startAmbient();
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.sys.game.canvas.removeEventListener('click', this.focusCanvas);
@@ -372,6 +387,7 @@ const cam = this.cameras.main;
         this.netGhosts.destroy();
         this.netGhosts = null;
       }
+      this.netSync = null;
     });
   }
 
@@ -384,6 +400,7 @@ const cam = this.cameras.main;
 
     this.actor.update(delta);
     this.netGhosts?.update(this.time.now, delta);
+    this.netSync?.update(this.time.now);
     this.dust.update(delta);
     this.updateAudio(delta);
     for (const s of this.areaBosses) {
@@ -935,6 +952,23 @@ const cam = this.cameras.main;
     this.actionBtn.setDepth(z).setStrokeStyle(3, end ? 0x7dff9b : 0xffd166).setVisible(true);
     this.actionLabel.setDepth(z + 1).setText(label).setVisible(true);
   }
+  /** ผู้เล่นที่ตัวแทะควรเล็ง: ใกล้สุดระหว่างเรา (ถ้ายังไม่ล้ม) กับตัวผีของเพื่อน · id ว่าง = ตัวเรา */
+  private nearestPlayer(fx?: number, fy?: number): { x: number; y: number; id?: string } {
+    const me = { x: this.actor.x, y: this.actor.y };
+    if (fx === undefined || fy === undefined || !this.netGhosts) return me;
+    const meAlive = !this.actor.isDead && !this.actor.isVictory;
+    let best: { x: number; y: number; id?: string } | null = meAlive ? me : null;
+    let bestD = best ? Phaser.Math.Distance.Between(fx, fy, me.x, me.y) : Infinity;
+    for (const g of this.netGhosts.peers()) {
+      const d = Phaser.Math.Distance.Between(fx, fy, g.x, g.y);
+      if (d < bestD) {
+        bestD = d;
+        best = { x: g.x, y: g.y, id: g.id };
+      }
+    }
+    return best ?? me;
+  }
+
   /** ตัวสุ่มสำหรับสร้างเนื้อหาแมพ: ออนไลน์ = seed เดียวกันทุกเครื่อง · เล่นคนเดียว = สุ่มปกติเหมือนเดิม */
   private rngFor(salt: number): () => number {
     return this.netWorld ? makeRng(this.layout.seed ^ salt) : Math.random;

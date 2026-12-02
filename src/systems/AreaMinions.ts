@@ -23,7 +23,8 @@ export function spawnAreaMinions(
   bosses: SpawnedBoss[],
   hooks: MinionHooks,
   random: () => number = Math.random,
-  extraPoints: { x: number; y: number }[] = []
+  extraPoints: { x: number; y: number }[] = [],
+  follow: boolean = false
 ): SpawnedMinion[] {
   const count = MINION.count[0] + Math.floor(random() * (MINION.count[1] - MINION.count[0] + 1));
   const out: SpawnedMinion[] = [];
@@ -32,7 +33,7 @@ export function spawnAreaMinions(
   for (const p of extraPoints) {
     const x = Phaser.Math.Clamp(p.x, EDGE, layout.width - EDGE);
     const y = Phaser.Math.Clamp(p.y, EDGE, layout.height - EDGE);
-    const minion = new Minion(scene, x, y, hooks);
+    const minion = new Minion(scene, x, y, hooks, follow);
     out.push({ minion, target: minionAsTarget(minion) });
   }
 
@@ -43,7 +44,7 @@ export function spawnAreaMinions(
       if (Math.hypot(x - layout.spawn.x, y - layout.spawn.y) < MINION.minFromSpawn) continue;
       if (bosses.some((b) => Math.hypot(x - b.x, y - b.y) < MINION.minFromBoss)) continue;
       if (out.some((m) => Math.hypot(x - m.minion.sprite.x, y - m.minion.sprite.y) < MINION.minBetween)) continue;
-      const minion = new Minion(scene, x, y, hooks);
+      const minion = new Minion(scene, x, y, hooks, follow);
       out.push({ minion, target: minionAsTarget(minion) });
       break;
     }

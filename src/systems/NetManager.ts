@@ -283,7 +283,14 @@ export class NetManager {
       if (st) st.sent++;
     }
   }
-
+  /** ส่งให้เพื่อนคนเดียว (id = peer id) */
+  sendTo(id: string, msg: any) {
+    const c = this.conns.get(id);
+    if (!c || !c.open) return;
+    c.send(msg);
+    const st = this.stats.get(id);
+    if (st) st.sent++;
+  }
   /** client ส่งให้ host (host เรียกไม่มีผล) */
   sendHost(msg: any) {
     if (this.role !== 'client') return;
