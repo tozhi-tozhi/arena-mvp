@@ -32,7 +32,8 @@ export function spawnAreaBosses(
   layout: AreaLayout,
   bossCount: number,
   hooks: BossHooks,
-  random: () => number = Math.random
+  random: () => number = Math.random,
+  follow: boolean = false
 ): SpawnedBoss[] {
   const spawned: SpawnedBoss[] = [];
 
@@ -62,6 +63,8 @@ export function spawnAreaBosses(
       if (tooClose) continue;
       const type = BOSS_TYPES[Math.floor(random() * BOSS_TYPES.length)];
       const boss = createBoss(scene, type, x, y, hooks);
+      if (follow) boss.setFollow(true); // ฝั่งเพื่อน: ไม่คิดเอง รับสถานะจาก host
+
       spawned.push({ boss, type, x, y, target: bossAsTarget(boss) });
       placed = true;
     }

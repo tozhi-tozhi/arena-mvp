@@ -221,12 +221,23 @@ const cam = this.cameras.main;
     }
 
     const bossHooks: BossHooks = {
-      getTargets: () => (this.actor.isDead ? [] : [this.actor.sprite]),
-      onHitTarget: (_target, damage, fx, fy) => {
-        this.actor.takeDamage(scaleBossDamage(damage, this.scaling.dmgMult), fx, fy);
+      // เป้าของบอส = เรา (ถ้ายังไม่ล้ม) + ตัวผีของเพื่อนทุกคน (peerId = เครื่องอื่น)
+      getTargets: () => {
+        const out: any[] = this.actor.isDead ? [] : [this.actor.sprite];
+        if (this.netGhosts) {
+          for (const g of this.netGhosts.peers()) out.push({ x: g.x, y: g.y, peerId: g.id });
+        }
+        return out;
       },
-      onBurn: (_target, delta) => {
-        this.actor.applyBurn(delta * this.scaling.burnMult);
+      onHitTarget: (target: any, damage: number, fx: number, fy: number) => {
+        const amt = scaleBossDamage(damage, this.scaling.dmgMult);
+        if (target && target.peerId && this.netSync) this.netSync.sendDamage(target.peerId, amt, fx, fy);
+        else this.actor.takeDamage(amt, fx, fy);
+      },
+      onBurn: (target: any, delta: number) => {
+        const d = delta * this.scaling.burnMult;
+        if (target && target.peerId && this.netSync) this.netSync.sendBurn(target.peerId, d);
+        else this.actor.applyBurn(d);
       },
       onDeath: (boss: BossBase) => {
         this.onBossDeath(boss);
@@ -250,7 +261,10 @@ const cam = this.cameras.main;
 
     this.bossAliveTracker.value = 0;
     const bossCount = this.seededCall(0xb055, () => rollBossCount(this.areaIndex));
-    this.areaBosses = spawnAreaBosses(this, L, bossCount, bossHooks, this.rngFor(0xb056));
+    this.areaBosses = spawnAreaBosses(
+      this, L, bossCount, bossHooks, this.rngFor(0xb056),
+      this.netWorld && net.role === 'client' // ฝั่งเพื่อนสร้างบอสแบบ "ตาม"
+    );
     this.bossAliveTracker.value = countAliveBosses(this.areaBosses);
     for (const s of this.areaBosses) {
       s.boss.def.hp = Math.round(s.boss.def.hp * this.scaling.hpMult);
@@ -372,8 +386,9 @@ const cam = this.cameras.main;
     this.dust = new AmbientDust(this, 35);
     if (this.netWorld) this.netGhosts = new NetGhosts(this, this.actor, 'world');
         if (this.netWorld) {
-      const sync = new NetWorldSync(this, () => this.areaMinions);
+            const sync = new NetWorldSync(this, () => this.areaMinions, () => this.areaBosses);
       sync.onDamage = (amount, fx, fy) => this.actor.takeDamage(amount, fx, fy); // ตัวแทะของ host ตีเราโดน
+            sync.onBurn = (delta) => this.actor.applyBurn(delta); // ไฟของบอส host เผาเราโดน
       this.netSync = sync;
     }
 
@@ -583,10 +598,13 @@ const cam = this.cameras.main;
   // Combat State
   // =====================================================
   private updateCombatState() {
-    if (!this.actor.isDead && !this.actor.isVictory) {
+    // host ตัดสินใจปลุกบอสจากผู้เล่นที่ใกล้สุดทุกคน · ฝั่งเพื่อนรับสถานะตื่นจาก host ไม่ปลุกเอง
+    if (!(this.netWorld && net.role === 'client')) {
       for (const s of this.areaBosses) {
         if (!s.boss.isAlive || !s.boss.isSleeping) continue;
-        const d = Phaser.Math.Distance.Between(this.actor.x, this.actor.y, s.boss.sprite.x, s.boss.sprite.y);
+        const near = this.nearestPlayer(s.boss.sprite.x, s.boss.sprite.y);
+        if (!near.id && (this.actor.isDead || this.actor.isVictory)) continue; // เราล้มและไม่มีเพื่อนใกล้กว่า
+        const d = Phaser.Math.Distance.Between(near.x, near.y, s.boss.sprite.x, s.boss.sprite.y);
         if (d <= DETECT_RADIUS) {
           s.boss.setSleeping(false);
           showDamage(this, s.boss.sprite.x, s.boss.sprite.y - 80, 'ต่อสู้!', '#ff5555', 1500);

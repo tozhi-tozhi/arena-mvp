@@ -43,6 +43,13 @@ export abstract class BossBase {
   protected damageMult: number = 1;
   protected groundOffsetY: number = 0;
   protected shadowVisible: boolean = true;
+  /** โหมดตาม (ฝั่งเพื่อน): ไม่คิดเอง รับสถานะจาก host แล้วแสดงผล */
+  protected follow: boolean = false;
+  protected netX: number = 0;
+  protected netY: number = 0;
+  protected netFlip: boolean = false;
+  /** ฉากตั้งไว้รับเหตุการณ์ "เราตีบอส" เพื่อส่งให้ host */
+  onNetHit: ((damage: number) => void) | null = null;
 
   constructor(scene: Phaser.Scene, def: BossDef, textureKey: string, x: number, y: number, hooks: BossHooks) {
     this.scene = scene;
@@ -78,7 +85,64 @@ export abstract class BossBase {
   get isSleeping(): boolean {
     return this.sleeping;
   }
+  // ---------- โหมดตาม (ฝั่งเพื่อน) ----------
+  setFollow(on: boolean) {
+    this.follow = on;
+    this.netX = this.sprite.x;
+    this.netY = this.sprite.y;
+  }
 
+  /** host: สถานะที่ส่งให้เพื่อน (บอสแต่ละตัวต่อยอดเพิ่มได้) */
+  getNet(): any {
+    return {
+      x: Math.round(this.sprite.x),
+      y: Math.round(this.sprite.y),
+      f: this.sprite.flipX ? 1 : 0,
+      h: this.hp,
+      sl: this.sleeping ? 1 : 0,
+      rg: this.rage ? 1 : 0,
+      tg: this.targetable ? 1 : 0
+    };
+  }
+
+  /** ฝั่งตาม: รับสถานะจาก host (ตรวจค่าก่อนใช้) */
+  applyNet(e: any) {
+    if (!this.follow || this.dead || !e) return;
+    const num = (v: any, d: number): number => (typeof v === 'number' && isFinite(v) ? v : d);
+    this.netX = num(e.x, this.netX);
+    this.netY = num(e.y, this.netY);
+    this.netFlip = e.f === 1;
+    this.hp = Math.max(0, Math.min(this.def.hp, num(e.h, this.hp)));
+    this.rage = e.rg === 1;
+    this.targetable = e.tg !== 0;
+    const sl = e.sl === 1;
+    if (sl !== this.sleeping) this.setSleeping(sl);
+    this.onNet(e);
+  }
+
+  /** บอสแต่ละตัวรับฟิลด์พิเศษเอง (ค่าเริ่มต้น: ไม่มี) */
+  protected onNet(_e: any): void {}
+
+  /** บอสแต่ละตัววาดภาพตามสถานะเอง (ค่าเริ่มต้น: ไม่มี) */
+  protected followTick(_delta: number): void {}
+
+  /** ฝั่งตาม: host ว่าบอสตายแล้ว — เล่นภาพตายแล้วลบ ไม่ดรอป ไม่เรียก onDeath */
+  netDie() {
+    if (this.dead) return;
+    this.dead = true;
+    this.gfx.clear();
+    this.onDie();
+    const x = this.sprite.x;
+    const y = this.sprite.y;
+    burst(this.scene, x, y, this.def.color, 30, 140, 9);
+    burst(this.scene, x, y, 0xffffff, 12, 100, 5);
+    ringEffect(this.scene, x, y, 200, 0xffffff, 600);
+    this.scene.cameras.main.shake(500, 0.02);
+    this.scene.tweens.killTweensOf(this.sprite);
+    this.sprite.destroy();
+    this.shadow.destroy();
+    this.gfx.destroy();
+  }
   protected get radius(): number {
     return this.sprite.displayWidth * 0.4;
   }
@@ -113,6 +177,14 @@ export abstract class BossBase {
     if (this.dead) return;
     syncShadow(this.shadow, this.sprite, this.groundOffsetY);
     this.shadow.setVisible(this.shadowVisible);
+    if (this.follow) {
+      const k = 1 - Math.exp(-delta / 90);
+      this.sprite.x += (this.netX - this.sprite.x) * k;
+      this.sprite.y += (this.netY - this.sprite.y) * k;
+      this.sprite.setFlipX(this.netFlip);
+      this.followTick(delta);
+      return;
+    }
     if (this.sleeping) {
       this.sprite.setVelocity(0); // หยุดเดิน
       return;                     // ไม่ประมวลผล AI (ไม่โจมตี)
@@ -126,6 +198,17 @@ export abstract class BossBase {
 
 takeDamage(amount: number) {
   if (this.dead || !this.targetable) return;
+  if (this.follow) {
+    // เลือดมาจาก host — ฝั่งตามทำแค่ภาพตอบสนอง แล้วส่งฮิตให้ host
+    this.sprite.setTint(0xffffff).setTintMode(Phaser.TintModes.FILL);
+    this.scene.time.delayedCall(100, () => {
+      if (!this.dead) this.resetTint();
+    });
+    showDamage(this.scene, this.sprite.x, this.sprite.y - this.sprite.displayHeight / 2, String(Math.round(amount)), '#c9b0ff');
+    this.onNetHit?.(amount);
+    return;
+  }
+
   const dmg = Math.round(amount * this.damageMult * 10) / 10;
   this.hp = Math.max(0, this.hp - dmg);
   this.sprite.setTint(0xffffff).setTintMode(Phaser.TintModes.FILL);

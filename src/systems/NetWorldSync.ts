@@ -1,52 +1,61 @@
-// src/systems/NetWorldSync.ts — ซิงก์เนื้อหาโลกที่ host คุม (ตอนนี้: ตัวแทะ) ให้เพื่อนเห็นตรงกัน
-// host รันสมองเต็ม ส่งสถานะทุกตัว 20 ครั้งต่อวินาที · client รับแล้วป้อนเข้าตัวแทะแบบ "ตาม"
+// src/systems/NetWorldSync.ts — ซิงก์เนื้อหาโลกที่ host คุม (ตัวแทะ + บอส) ให้เพื่อนเห็นตรงกัน
+// host รันสมองเต็ม ส่งสถานะทุกตัว 20 ครั้งต่อวินาที · client รับแล้วป้อนเข้าตัวที่ "ตาม"
 // รหัสของแต่ละตัว = ลำดับในรายการ (แมพมาจาก seed เดียวกัน ลำดับจึงตรงกันทุกเครื่อง)
 // ส่งครบทุกแพ็กเก็ต ไม่พึ่งแพ็กเก็ตก่อนหน้า (เน็ต reliable:false) — ตายและวงเตือนอยู่ในสแนปช็อตทุกครั้ง
 // ฮิต (client → host) และดาเมจ (host → เจ้าของ) แนบซ้ำสั้น ๆ แล้วตัดซ้ำด้วยเลขเหตุการณ์
+// ไฟไหม้ (host → เจ้าของ) รวมเป็นก้อนทุก 100 ms
 // ทำงานเองได้: ผูกกับฉากเอง ดักข้อความเอง ไม่ต้องมีใครเรียก update
 import Phaser from 'phaser';
 import { GAME_WIDTH, GAME_HEIGHT, DEPTH } from '../config';
 import { net } from './NetManager';
 import type { SpawnedMinion } from './AreaMinions';
+import type { SpawnedBoss } from './AreaBosses';
 
 const SEND_EVERY_MS = 50;
 const LABEL_EVERY_MS = 250;
+const BURN_EVERY_MS = 100;
 const HIT_KEEP_MS = 600; // แนบฮิตซ้ำกี่ ms (กันแพ็กเก็ตหาย)
 const SEEN_KEEP_MS = 5000; // จำเลขเหตุการณ์ที่เห็นแล้วกี่ ms
 const DMG_MAX = 2000;
+const BURN_MAX = 500;
 
 interface MyHit {
   hid: number;
   i: number;
   d: number;
+  boss: boolean;
   at: number;
 }
 
 export class NetWorldSync {
   private scene: Phaser.Scene;
   private getMinions: () => SpawnedMinion[];
+  private getBosses: () => SpawnedBoss[];
   private lastSendAt: number = -1;
   /** host: เลขลำดับแพ็กเก็ตที่ส่ง · client: เลขล่าสุดที่รับ */
   private seq: number = 0;
   private lastQ: number = -1;
   private pending: any[] | null = null;
+  private pendingB: any[] | null = null;
   private warned: boolean = false;
   private gone: boolean = false;
   private sent: number = 0;
   private got: number = 0;
-  private used: number = 0;
   private stale: number = 0;
   private mismatch: number = 0;
   private err: number = 0;
   private hostN: number = -1;
+  private hostB: number = -1;
   private label: Phaser.GameObjects.Text;
   private labelAt: number = 0;
   private prevHandler: ((fromId: string, m: any) => void) | null;
   private handler: (fromId: string, m: any) => void;
 
-  // ---------- ฮิต / ดาเมจ ----------
+  // ---------- ฮิต / ดาเมจ / ไฟไหม้ ----------
   /** client: ตัวรับดาเมจที่ host ส่งมา (ฉากตั้งให้เรียก actor.takeDamage) */
   onDamage: ((amount: number, fx: number, fy: number) => void) | null = null;
+  /** client: ตัวรับไฟไหม้ที่ host ส่งมา (ฉากตั้งให้เรียก actor.applyBurn) */
+  onBurn: ((deltaMs: number) => void) | null = null;
   private hooked: boolean = false;
   private myHits: MyHit[] = [];
   private hitBase: number = Math.floor(Math.random() * 1000000000);
@@ -55,14 +64,17 @@ export class NetWorldSync {
   private dmgSeq: number = Math.floor(Math.random() * 1000000000);
   private seen = new Map<string, number>();
   private seenPruneAt: number = 0;
+  private burnAcc = new Map<string, number>();
+  private lastBurnAt: number = 0;
   private hitsSent: number = 0;
   private hitsGot: number = 0;
   private dmgSent: number = 0;
   private dmgGot: number = 0;
 
-  constructor(scene: Phaser.Scene, getMinions: () => SpawnedMinion[]) {
+  constructor(scene: Phaser.Scene, getMinions: () => SpawnedMinion[], getBosses: () => SpawnedBoss[]) {
     this.scene = scene;
     this.getMinions = getMinions;
+    this.getBosses = getBosses;
 
     this.label = scene.add
       .text(GAME_WIDTH - 12, GAME_HEIGHT - 30, '', {
@@ -91,6 +103,10 @@ export class NetWorldSync {
         this.onDmg(fromId, m);
         return;
       }
+      if (m && m.t === 'bn') {
+        this.onBurnMsg(m);
+        return;
+      }
       if (this.prevHandler) this.prevHandler(fromId, m);
     };
     net.onMessage = this.handler;
@@ -100,7 +116,7 @@ export class NetWorldSync {
   }
 
   // ---------------------------------------------------------------
-  // สถานะตัวแทะ (host → client)
+  // สถานะตัวแทะ + บอส (host → client)
   // ---------------------------------------------------------------
   /** client: รับข้อความ ents จาก host (ตัดแพ็กเก็ตเก่าด้วยเลขลำดับ q) */
   onEnts(m: any) {
@@ -112,6 +128,7 @@ export class NetWorldSync {
     }
     this.lastQ = m.q;
     if (Array.isArray(m.m)) this.pending = m.m;
+    if (Array.isArray(m.b)) this.pendingB = m.b;
   }
 
   private tick() {
@@ -127,6 +144,7 @@ export class NetWorldSync {
     if (!net.role || net.status !== 'online') return;
     if (net.role === 'host') {
       this.send(now);
+      this.flushBurn(now);
     } else {
       if (!this.hooked) this.bindHits();
       this.apply();
@@ -146,38 +164,73 @@ export class NetWorldSync {
         return { d: 1 };
       }
     });
-    net.broadcast({ t: 'ents', q: ++this.seq, m });
+    const b = this.getBosses().map((s) => {
+      try {
+        return s.boss.isAlive ? s.boss.getNet() : { d: 1 };
+      } catch (_e) {
+        this.err++;
+        return { d: 1 };
+      }
+    });
+    net.broadcast({ t: 'ents', q: ++this.seq, m, b });
     this.sent++;
   }
 
   private apply() {
     const p = this.pending;
-    if (!p) return;
+    const pb = this.pendingB;
     this.pending = null;
-    const list = this.getMinions();
-    this.hostN = p.length;
-    if (p.length !== list.length) {
-      this.mismatch++;
-      if (!this.warned) {
-        this.warned = true;
-        console.warn(`[sync] จำนวนตัวแทะไม่ตรงกัน host ${p.length} · เรา ${list.length}`);
+    this.pendingB = null;
+
+    if (p) {
+      const list = this.getMinions();
+      this.hostN = p.length;
+      if (p.length !== list.length) this.noteMismatch(`ตัวแทะ host ${p.length} · เรา ${list.length}`);
+      // ใช้เท่าที่มีทั้งสองฝั่ง ไม่ทิ้งทั้งแพ็กเก็ต · ตัวหนึ่งพังไม่ฉุดตัวอื่น
+      const n = Math.min(p.length, list.length);
+      for (let i = 0; i < n; i++) {
+        const e = p[i];
+        const s = list[i];
+        if (!e || !s || !s.minion.isAlive) continue;
+        try {
+          if (e.d === 1) this.vanish(s);
+          else s.minion.applyNet(e);
+        } catch (err) {
+          this.fail(err);
+        }
       }
     }
-    // ใช้เท่าที่มีทั้งสองฝั่ง ไม่ทิ้งทั้งแพ็กเก็ต · ตัวหนึ่งพังไม่ฉุดตัวอื่น
-    const n = Math.min(p.length, list.length);
-    for (let i = 0; i < n; i++) {
-      const e = p[i];
-      const s = list[i];
-      if (!e || !s || !s.minion.isAlive) continue;
-      try {
-        if (e.d === 1) this.vanish(s);
-        else s.minion.applyNet(e);
-      } catch (err) {
-        this.err++;
-        if (this.err === 1) console.warn('[sync] ใช้ข้อมูลตัวแทะไม่สำเร็จ', err);
+
+    if (pb) {
+      const list = this.getBosses();
+      this.hostB = pb.length;
+      if (pb.length !== list.length) this.noteMismatch(`บอส host ${pb.length} · เรา ${list.length}`);
+      const n = Math.min(pb.length, list.length);
+      for (let i = 0; i < n; i++) {
+        const e = pb[i];
+        const s = list[i];
+        if (!e || !s || !s.boss.isAlive) continue;
+        try {
+          if (e.d === 1) this.vanishBoss(s);
+          else s.boss.applyNet(e);
+        } catch (err) {
+          this.fail(err);
+        }
       }
     }
-    this.used++;
+  }
+
+  private noteMismatch(text: string) {
+    this.mismatch++;
+    if (!this.warned) {
+      this.warned = true;
+      console.warn(`[sync] จำนวนไม่ตรงกัน ${text}`);
+    }
+  }
+
+  private fail(err: any) {
+    this.err++;
+    if (this.err === 1) console.warn('[sync] ใช้ข้อมูลไม่สำเร็จ', err);
   }
 
   /** host ว่าตัวนี้ตายแล้ว — ลบเงียบ ๆ ไม่ดรอปของ (ของดรอปซิงก์ตอน E5) */
@@ -187,20 +240,30 @@ export class NetWorldSync {
     s.minion.destroy();
   }
 
+  private vanishBoss(s: SpawnedBoss) {
+    try { s.collider?.destroy(); } catch { /* กันทำลายซ้ำ */ }
+    s.collider = undefined;
+    s.boss.netDie();
+  }
+
   // ---------------------------------------------------------------
-  // ฮิต: client ตีตัวแทะ → host ลดเลือดจริง
+  // ฮิต: client ตีตัวแทะ/บอส → host ลดเลือดจริง
   // ---------------------------------------------------------------
   private bindHits() {
-    const list = this.getMinions();
-    if (list.length === 0) return;
+    const ms = this.getMinions();
+    const bs = this.getBosses();
+    if (ms.length === 0 && bs.length === 0) return;
     this.hooked = true;
-    list.forEach((s, i) => {
-      s.minion.onNetHit = (d: number) => this.recordHit(i, d);
+    ms.forEach((s, i) => {
+      s.minion.onNetHit = (d: number) => this.recordHit(i, d, false);
+    });
+    bs.forEach((s, i) => {
+      s.boss.onNetHit = (d: number) => this.recordHit(i, d, true);
     });
   }
 
-  private recordHit(i: number, d: number) {
-    this.myHits.push({ hid: this.hitBase + ++this.hitSeq, i, d, at: this.scene.time.now });
+  private recordHit(i: number, d: number, boss: boolean) {
+    this.myHits.push({ hid: this.hitBase + ++this.hitSeq, i, d, boss, at: this.scene.time.now });
     this.hitsSent++;
   }
 
@@ -210,34 +273,42 @@ export class NetWorldSync {
     if (this.myHits.length === 0) return;
     if (this.lastHitSendAt >= 0 && now - this.lastHitSendAt < SEND_EVERY_MS) return;
     this.lastHitSendAt = now;
-    net.sendHost({ t: 'mh', h: this.myHits.map((h) => ({ k: h.hid, i: h.i, d: h.d })) });
+    net.sendHost({ t: 'mh', h: this.myHits.map((h) => ({ k: h.hid, i: h.i, d: h.d, b: h.boss ? 1 : 0 })) });
   }
 
-  /** host: รับฮิตของเพื่อน แล้วใช้ takeHit ของจริง (ลดเลือด/ตาย/ดรอป ทำที่ host) */
+  /** host: รับฮิตของเพื่อน แล้วใช้ takeHit/takeDamage ของจริง (ลดเลือด/ตาย/ดรอป ทำที่ host) */
   private onHits(from: string, m: any) {
     if (net.role !== 'host' || !Array.isArray(m.h)) return;
     const now = this.scene.time.now;
-    const list = this.getMinions();
+    const minions = this.getMinions();
+    const bosses = this.getBosses();
     for (const h of m.h) {
       if (!h || !Number.isFinite(h.k) || !Number.isFinite(h.i) || !Number.isFinite(h.d)) continue;
       const key = `${from}:h${h.k}`;
       if (this.seen.has(key)) continue;
       this.seen.set(key, now);
-      const s = list[Math.round(h.i)];
-      if (!s || !s.minion.isAlive) continue;
+      const idx = Math.round(h.i);
       const dmg = Math.max(1, Math.min(DMG_MAX, Math.round(h.d)));
-      this.hitsGot++;
       try {
-        s.minion.takeHit(dmg);
+        if (h.b === 1) {
+          const s = bosses[idx];
+          if (!s || !s.boss.isAlive) continue;
+          this.hitsGot++;
+          s.boss.takeDamage(dmg);
+        } else {
+          const s = minions[idx];
+          if (!s || !s.minion.isAlive) continue;
+          this.hitsGot++;
+          s.minion.takeHit(dmg);
+        }
       } catch (err) {
-        this.err++;
-        if (this.err === 1) console.warn('[sync] ใช้ฮิตของเพื่อนไม่สำเร็จ', err);
+        this.fail(err);
       }
     }
   }
 
   // ---------------------------------------------------------------
-  // ดาเมจ: host ตัดสินว่าตัวแทะตีเพื่อนโดน → ส่งให้เครื่องเจ้าของรับเอง
+  // ดาเมจ + ไฟไหม้: host ตัดสินว่าเพื่อนโดน → ส่งให้เครื่องเจ้าของรับเอง
   // ---------------------------------------------------------------
   /** host เรียก: ส่งดาเมจให้เพื่อนคนนั้น (แนบซ้ำ 3 ครั้ง ตัดซ้ำที่ปลายทางด้วยเลข) */
   sendDamage(id: string, amount: number, fx: number, fy: number) {
@@ -253,6 +324,21 @@ export class NetWorldSync {
     });
   }
 
+  /** host เรียกทุกเฟรมที่เพื่อนอยู่ในไฟ — สะสมแล้วส่งเป็นก้อนทุก 100 ms */
+  sendBurn(id: string, deltaMs: number) {
+    if (this.gone) return;
+    this.burnAcc.set(id, (this.burnAcc.get(id) ?? 0) + deltaMs);
+  }
+
+  private flushBurn(now: number) {
+    if (now - this.lastBurnAt < BURN_EVERY_MS) return;
+    this.lastBurnAt = now;
+    for (const [id, ms] of this.burnAcc) {
+      if (ms > 0) net.sendTo(id, { t: 'bn', d: Math.round(ms) });
+    }
+    this.burnAcc.clear();
+  }
+
   /** client: รับดาเมจจาก host */
   private onDmg(from: string, m: any) {
     if (net.role !== 'client' || !Number.isFinite(m.id) || !Number.isFinite(m.a)) return;
@@ -264,6 +350,13 @@ export class NetWorldSync {
     const fx = Number.isFinite(m.x) ? m.x : 0;
     const fy = Number.isFinite(m.y) ? m.y : 0;
     if (this.onDamage) this.onDamage(amount, fx, fy);
+  }
+
+  /** client: รับไฟไหม้จาก host */
+  private onBurnMsg(m: any) {
+    if (net.role !== 'client' || !Number.isFinite(m.d)) return;
+    const d = Math.max(1, Math.min(BURN_MAX, Math.round(m.d)));
+    if (this.onBurn) this.onBurn(d);
   }
 
   private pruneSeen(now: number) {
@@ -281,13 +374,16 @@ export class NetWorldSync {
     this.labelAt = now;
     if (!this.label.active) return;
     const n = this.getMinions().length;
+    const nb = this.getBosses().length;
     if (!net.role || net.status !== 'online') {
       this.label.setText('ซิงก์: ไม่ได้ออนไลน์');
     } else if (net.role === 'host') {
-      this.label.setText(`ซิงก์ host · ส่ง ${this.sent} · ตัวแทะ ${n} · ฮิตรับ ${this.hitsGot} · ดาเมจส่ง ${this.dmgSent} · พลาด ${this.err}`);
+      this.label.setText(
+        `ซิงก์ host · ส่ง ${this.sent} · แทะ ${n} บอส ${nb} · ฮิตรับ ${this.hitsGot} · ดาเมจส่ง ${this.dmgSent} · พลาด ${this.err}`
+      );
     } else {
       this.label.setText(
-        `ซิงก์ client · รับ ${this.got} · ไม่ตรง ${this.mismatch} · ฮิตส่ง ${this.hitsSent} · ดาเมจรับ ${this.dmgGot} · พลาด ${this.err} · host ${this.hostN}/เรา ${n}`
+        `ซิงก์ client · รับ ${this.got} · ไม่ตรง ${this.mismatch} · ฮิตส่ง ${this.hitsSent} · ดาเมจรับ ${this.dmgGot} · พลาด ${this.err} · host ${this.hostN}/${this.hostB} เรา ${n}/${nb}`
       );
     }
   }

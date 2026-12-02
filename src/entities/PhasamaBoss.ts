@@ -9,6 +9,9 @@ import { MAG_FRAMES, magKey, magmusReady, measureAlpha, type MagClip } from '../
 type State = 'chase' | 'telegraph' | 'flame' | 'dash' | 'spin' | 'dizzy' | 'recover';
 type AttackId = 'flame' | 'dash' | 'spin';
 type Then = 'hold' | 'loop' | 'ping' | 'idle';
+const STATE_LIST: State[] = ['chase', 'telegraph', 'flame', 'dash', 'spin', 'dizzy', 'recover'];
+const ATK_LIST: AttackId[] = ['flame', 'dash', 'spin'];
+
 interface Step {
   clip: MagClip;
   from: number; // เฟรมเริ่ม (นับจาก 0)
@@ -65,14 +68,156 @@ export class PhasamaBoss extends BossBase {
 
   private dying: boolean = false;
   private dyingT: number = 0;
-
+  // ---------- โหมดตาม (ฝั่งเพื่อน) ----------
+  private fState: State = 'chase';
+  private fTp: number = 0;
+  private fSub: number = 0;
+  private fAngle: number = 0;
+  private fClip: MagClip = 'idle';
+  private fIdx: number = 0;
+  private fPivot: boolean = false;
+  private fTint: string = '';
+  private fBall: boolean = false;
   constructor(scene: Phaser.Scene, x: number, y: number, hooks: BossHooks) {
     super(scene, BOSS_DEFS.phasama, magmusReady(scene) ? magKey('idle', 0) : 'boss_phasama', x, y, hooks);
     this.useFrames = magmusReady(scene);
     if (this.useFrames) this.setupFrames();
     this.enterChase();
   }
+  // ======================================================
+  //  โหมดตาม — host ส่งสถานะ ฝั่งเพื่อนแสดงภาพเดียวกัน (ไม่มีดาเมจ)
+  // ======================================================
+  getNet(): any {
+    const e = super.getNet();
+    e.ps = STATE_LIST.indexOf(this.state);
+    e.ca = ATK_LIST.indexOf(this.current);
+    e.fa = Math.round(this.flameAngle * 1000) / 1000;
+    e.dx = Math.round(this.dir.x * 100) / 100;
+    e.dy = Math.round(this.dir.y * 100) / 100;
+    e.tp =
+      this.state === 'telegraph'
+        ? Math.round(Phaser.Math.Clamp(1 - this.timer / this.telegraphMs(this.current), 0, 1) * 100) / 100
+        : 0;
+    e.ss = this.spinSub === 'move' ? 0 : this.spinSub === 'aim' ? 1 : 2;
+    e.c = this.step ? this.step.clip : 'idle';
+    e.i = this.aIdx;
+    e.pv = this.pivotOn ? 1 : 0;
+    e.an = Math.round(this.sprite.angle);
+    return e;
+  }
 
+  protected onNet(e: any) {
+    const num = (v: any, d: number): number => (typeof v === 'number' && isFinite(v) ? v : d);
+    this.fState = STATE_LIST[Math.max(0, Math.min(STATE_LIST.length - 1, Math.round(num(e.ps, 0))))];
+    this.current = ATK_LIST[Math.max(0, Math.min(ATK_LIST.length - 1, Math.round(num(e.ca, 0))))];
+    this.flameAngle = num(e.fa, this.flameAngle);
+    this.dir.set(num(e.dx, 1), num(e.dy, 0));
+    this.fTp = num(e.tp, 0);
+    this.fSub = Math.round(num(e.ss, 0));
+    this.fAngle = num(e.an, 0);
+    this.fPivot = e.pv === 1;
+    const clip: MagClip =
+      typeof e.c === 'string' && Object.prototype.hasOwnProperty.call(MAG_FRAMES, e.c) ? (e.c as MagClip) : 'idle';
+    this.fClip = clip;
+    this.fIdx = Math.max(0, Math.min(MAG_FRAMES[clip] - 1, Math.round(num(e.i, 0))));
+  }
+
+  protected followTick(delta: number) {
+    this.elapsed += delta;
+
+    // ภาพตัวบอส
+    if (this.useFrames) {
+      this.setPivot(this.fPivot);
+      this.showFrame(magKey(this.fClip, this.fIdx));
+    } else {
+      const ball = this.fState === 'spin' || (this.fState === 'telegraph' && this.current === 'spin');
+      if (ball !== this.fBall) {
+        this.fBall = ball;
+        this.setBall(ball);
+      }
+    }
+
+    // มุมหมุน: ลูกข่างหมุนต่อเองระหว่างรอแพ็กเก็ตถัดไป
+    if (this.fState === 'spin') {
+      this.fAngle += (PHASAMA.spin.spinDegPerSec * delta) / 1000;
+      this.sprite.setAngle(this.fAngle);
+    } else if (this.fState === 'telegraph' && this.current === 'spin') {
+      this.sprite.setAngle(Math.sin(this.elapsed / 30) * 6);
+    } else {
+      this.sprite.setAngle(0);
+    }
+
+    // สีตัว: เปลี่ยนเมื่อสถานะเปลี่ยนเท่านั้น (ไม่ทับแฟลชตอนโดนตี)
+    const red = Math.floor(this.elapsed / 100) % 2 === 0;
+    const key = this.fState === 'telegraph' ? (red ? 'r' : 'n') : this.fState === 'dizzy' ? 'y' : 'n';
+    if (key !== this.fTint) {
+      this.fTint = key;
+      if (key === 'r') this.sprite.setTint(0xff5555);
+      else if (key === 'y') this.sprite.setTint(0xffff99);
+      else this.resetTint();
+    }
+
+    // ภาพเตือน/ไฟ/วงลูกข่าง
+    const g = this.gfx;
+    g.clear();
+    switch (this.fState) {
+      case 'telegraph':
+        this.fTp = Math.min(1, this.fTp + delta / this.telegraphMs(this.current));
+        this.drawTelegraph(this.fTp);
+        break;
+      case 'flame': {
+        const F = PHASAMA.flame;
+        this.drawFlame(this.flameAngle, F.length, F.halfAngle);
+        this.emitFlame(this.flameAngle, F.length, F.halfAngle, delta);
+        break;
+      }
+      case 'dash': {
+        const D = PHASAMA.dash;
+        const a = Math.atan2(this.dir.y, this.dir.x);
+        this.drawFlame(a, D.flameLength, D.flameHalfAngle);
+        this.emitFlame(a, D.flameLength, D.flameHalfAngle, delta);
+        break;
+      }
+      case 'spin':
+        this.followSpin(delta);
+        break;
+      case 'dizzy': {
+        g.fillStyle(0xffe066, 0.95);
+        for (let i = 0; i < 3; i++) {
+          const a = this.elapsed / 200 + (i * Math.PI * 2) / 3;
+          g.fillCircle(
+            this.sprite.x + Math.cos(a) * 20,
+            this.sprite.y - this.sprite.displayHeight / 2 - 8 + Math.sin(a) * 6,
+            4
+          );
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private followSpin(delta: number) {
+    const S = PHASAMA.spin;
+    const g = this.gfx;
+    const x = this.sprite.x;
+    const y = this.sprite.y;
+    const flick = 0.95 + Math.random() * 0.05;
+    g.fillStyle(0xff5a1a, 0.22);
+    g.fillCircle(x, y, S.ringRadius * flick);
+    g.lineStyle(4, 0xffb030, 0.8);
+    g.strokeCircle(x, y, S.ringRadius * flick);
+    this.emitRing(delta, S.ringRadius);
+    if (this.fSub === 1) {
+      const len = (S.dashSpeed * S.dashDurationMs) / 1000;
+      g.lineStyle(10, 0xff3333, 0.6);
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + this.dir.x * len, y + this.dir.y * len);
+      g.strokePath();
+    }
+  }
   // รัศมีอิงความกว้างที่กำหนด ไม่ใช่ขนาดผืนผ้าใบของรูป
   protected get radius(): number {
     return this.def.displayWidth * 0.4;
