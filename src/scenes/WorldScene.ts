@@ -57,7 +57,10 @@ const ZOOM_DAMP_MS = 260;
 const STEP_DIST = 46;      // เดินกี่ px ต่อ 1 ก้าว (เสียงเท้า)
 const LOW_HP_RATIO = 0.34; // เลือดต่ำกว่าสัดส่วนนี้ = หัวใจเต้น
 const HINT_REFRESH_MS = 1000; // ใบ้อัปเดตทุก 1 วิ (เดิม 2 — ตัวเลขเมตรต้องทันตา)
-
+const REVIVE_RANGE = 90; // ระยะที่ฟื้นเพื่อนได้ (px)
+const REVIVE_HOLD_MS = 2000; // กดค้างนานเท่านี้ถึงฟื้น
+const REVIVE_HP = 0.3; // เลือดหลังฟื้น (สัดส่วน)
+const DOWN_HOLD_MS = 1600; // ล้มครบแล้วค้างท่านอนก่อนขึ้นหน้าจบ
 export class WorldScene extends Phaser.Scene {
   private actor!: PlayerActor;
   private uiCam!: UiCamera;
@@ -68,6 +71,18 @@ export class WorldScene extends Phaser.Scene {
   private netWorld = false; // ออกล่าออนไลน์: แมพ seed เดียวกับ host
   private netGhosts: NetGhosts | null = null;
   private netSync: NetWorldSync | null = null;
+  // ระบบล้ม/ฟื้น
+  private reviveGfx!: Phaser.GameObjects.Graphics;
+  private reviveCandidate: { id: string; x: number; y: number } | null = null;
+  private reviveMs = 0;
+  private actionHeld = false;
+  private downAt = -1;
+  private downDiag!: Phaser.GameObjects.Text;
+  private overWhy = 'ยังไม่จบ';
+
+  private spectate!: Phaser.GameObjects.Rectangle;
+  private spectating = false;
+
   private items: DroppedItem[] = [];
   private pouchText!: Phaser.GameObjects.Text;
   private lastPouchLabel = '';
@@ -223,9 +238,11 @@ const cam = this.cameras.main;
     const bossHooks: BossHooks = {
       // เป้าของบอส = เรา (ถ้ายังไม่ล้ม) + ตัวผีของเพื่อนทุกคน (peerId = เครื่องอื่น)
       getTargets: () => {
-        const out: any[] = this.actor.isDead ? [] : [this.actor.sprite];
+        const out: any[] = this.actor.isDead || this.actor.isDowned ? [] : [this.actor.sprite];
         if (this.netGhosts) {
-          for (const g of this.netGhosts.peers()) out.push({ x: g.x, y: g.y, peerId: g.id });
+          for (const g of this.netGhosts.peers()) {
+            if (!g.down) out.push({ x: g.x, y: g.y, peerId: g.id });
+          }
         }
         return out;
       },
@@ -255,7 +272,11 @@ const cam = this.cameras.main;
           .filter((s) => s.boss.isAlive && !s.boss.isSleeping)
           .map((s) => s.target)
       ],
-      onDeathShown: () => this.onPlayerDied()
+      onDeathShown: () => {
+        this.overWhy = 'ตายตรง ๆ (ไม่ผ่านระบบล้ม)';
+        this.onPlayerDied();
+      },
+      onDown: () => this.shouldGoDown()
     }, profiles.local);
     this.lastHpForChannel = this.actor.hp;
 
@@ -286,7 +307,8 @@ const cam = this.cameras.main;
       },
       onDeath: (m: Minion) => this.onMinionDeath(m),
       playerAlive: () =>
-        (!this.actor.isDead && !this.actor.isVictory) || (this.netGhosts ? this.netGhosts.peers().length > 0 : false),
+        (!this.actor.isDead && !this.actor.isVictory && !this.actor.isDowned) ||
+        (this.netGhosts ? this.netGhosts.peers().some((p) => !p.down) : false),
       playerPos: (fx?: number, fy?: number) => this.nearestPlayer(fx, fy)
     };
     // ฝั่งเพื่อน (client) สร้างตัวแทะแบบ "ตาม" — host เป็นคนคิด
@@ -388,9 +410,33 @@ const cam = this.cameras.main;
         if (this.netWorld) {
             const sync = new NetWorldSync(this, () => this.areaMinions, () => this.areaBosses);
       sync.onDamage = (amount, fx, fy) => this.actor.takeDamage(amount, fx, fy); // ตัวแทะของ host ตีเราโดน
-            sync.onBurn = (delta) => this.actor.applyBurn(delta); // ไฟของบอส host เผาเราโดน
+      sync.onBurn = (delta) => this.actor.applyBurn(delta); // ไฟของบอส host เผาเราโดน
+      sync.onOver = () => {
+        this.overWhy = 'host ประกาศ';
+        this.onPlayerDied();
+      };
+      sync.onRevive = () => {
+        if (this.actor.isDowned) this.actor.revive(REVIVE_HP); // เพื่อนฟื้นให้
+      };
+
+      sync.onTakeOver = () => {
+        this.netWorld = false; // เล่นคนเดียวต่อ: ปลดกติกาออนไลน์ (ตายแล้วจบเหมือนเดิม · ข้ามแอเรียได้)
+        showDamage(this, this.actor.x, this.actor.y - 70, 'host หลุด — เล่นต่อคนเดียว', '#ffd166', 2500);
+      };
       this.netSync = sync;
     }
+    this.reviveGfx = this.add.graphics().setDepth(DEPTH.PLAYER + 2);
+    this.spectate = this.add.rectangle(this.actor.x, this.actor.y, 2, 2, 0x000000, 0);
+    this.spectating = false;
+    this.reviveCandidate = null;
+    this.downDiag = this.add.text(12, GAME_HEIGHT - 10, '', {
+      fontFamily: 'monospace', fontSize: '11px', color: '#ffd166',
+      stroke: '#000000', strokeThickness: 3
+    }).setOrigin(0, 1).setDepth(DEPTH.HUD).setScrollFactor(0);
+
+    this.reviveMs = 0;
+    this.actionHeld = false;
+    this.downAt = -1;
 
     sfx.startAmbient();
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
@@ -426,7 +472,7 @@ const cam = this.cameras.main;
     }
     this.updateCombatState();
     this.updateHealChannel(delta);
-
+    this.updateDownRevive(delta);
     const ctx = this.questContext();
 
     if (tickBossDeath(this.areaBosses, this.bossAliveTracker)) {
@@ -465,14 +511,14 @@ const cam = this.cameras.main;
       }
       return;
     }
-
+    if (this.actor.isDowned) return; // ล้ม: เก็บของ/เปิดประตู/ผนึกไม่ได้ รอเพื่อนมาฟื้น
     const px = this.actor.x;
     const py = this.actor.y;
     for (const it of this.items) it.checkPlayerDistance(px, py);
     this.returnGate.checkPlayerDistance(px, py);
     this.exitGate.checkPlayerDistance(px, py);
 
-    if (pressed(this.keyInteract, 'E') && !this.tripEnded && !this.isTransitioning) {
+    if (pressed(this.keyInteract, 'E') && !this.tripEnded && !this.isTransitioning && !this.reviveCandidate) {
       if (this.minigame) {
         this.minigame.press();
         return;
@@ -603,7 +649,7 @@ const cam = this.cameras.main;
       for (const s of this.areaBosses) {
         if (!s.boss.isAlive || !s.boss.isSleeping) continue;
         const near = this.nearestPlayer(s.boss.sprite.x, s.boss.sprite.y);
-        if (!near.id && (this.actor.isDead || this.actor.isVictory)) continue; // เราล้มและไม่มีเพื่อนใกล้กว่า
+        if (!near.id && (this.actor.isDead || this.actor.isVictory || this.actor.isDowned)) continue; // เราล้มและไม่มีเพื่อนใกล้กว่า
         const d = Phaser.Math.Distance.Between(near.x, near.y, s.boss.sprite.x, s.boss.sprite.y);
         if (d <= DETECT_RADIUS) {
           s.boss.setSleeping(false);
@@ -683,7 +729,7 @@ const cam = this.cameras.main;
 
   /** เสียงเท้าตามชนิดพื้น + หัวใจเต้นตอนเลือดต่ำ */
   private updateAudio(delta: number) {
-    if (this.tripEnded || this.actor.isDead || this.actor.isVictory) return;
+    if (this.tripEnded || this.actor.isDead || this.actor.isVictory || this.actor.isDowned) return;
     const body: any = this.actor.sprite.body;
     if (!body) return;
     const speed = Math.hypot(body.velocity.x, body.velocity.y);
@@ -806,6 +852,7 @@ const cam = this.cameras.main;
 
   private onPlayerDied() {
     if (this.tripEnded) return;
+    if (this.actor.isDowned) this.actor.finishDown(); // ล้มครบ = จบจริง (ให้กด R กลับฐานได้)
     this.tripEnded = true;
     this.stopAllChannels();
     this.pouchPanel.close();
@@ -927,7 +974,11 @@ const cam = this.cameras.main;
     this.actionBtn.on('pointerover', () => this.actionBtn.setFillStyle(0x34290f, 0.97));
     this.actionBtn.on('pointerout', () => this.actionBtn.setFillStyle(0x1b1810, 0.94));
     this.actionBtn.on('pointerdown', () => {
+      this.actionHeld = true; // กดค้าง = ฟื้นเพื่อน
       touch.pulse(this.actor.isDead || this.actor.isVictory ? 'R' : 'E');
+    });
+    this.input.on('pointerup', () => {
+      this.actionHeld = false;
     });
     this.actionLabel = this.add.text(x, y, '', {
       fontFamily: '"Noto Sans Thai", monospace', fontSize: '20px', fontStyle: 'bold',
@@ -938,7 +989,9 @@ const cam = this.cameras.main;
   /** ชื่อการกระทำที่กด E แล้วจะเกิดขึ้นตอนนี้ — ลำดับต้องตรงกับบล็อก E ใน update() ('' = ไม่มี) */
   private currentAction(): string {
     if (this.actor.isDead || this.actor.isVictory) return 'กลับฐาน';
+    if (this.actor.isDowned) return 'รอเพื่อนมาฟื้น';
     if (this.tripEnded || this.isTransitioning || this.menu.isOpen) return '';
+    if (this.reviveCandidate) return 'ฟื้นเพื่อน (กดค้าง)';
     if (this.minigame) return 'กด!';
     const px = this.actor.x;
     const py = this.actor.y;
@@ -970,14 +1023,15 @@ const cam = this.cameras.main;
     this.actionBtn.setDepth(z).setStrokeStyle(3, end ? 0x7dff9b : 0xffd166).setVisible(true);
     this.actionLabel.setDepth(z + 1).setText(label).setVisible(true);
   }
-  /** ผู้เล่นที่ตัวแทะควรเล็ง: ใกล้สุดระหว่างเรา (ถ้ายังไม่ล้ม) กับตัวผีของเพื่อน · id ว่าง = ตัวเรา */
+  /** ผู้เล่นที่ตัวแทะ/บอสควรเล็ง: ใกล้สุดระหว่างเรา (ถ้ายังไม่ล้ม) กับตัวผีของเพื่อนที่ยังไม่ล้ม · id ว่าง = ตัวเรา */
   private nearestPlayer(fx?: number, fy?: number): { x: number; y: number; id?: string } {
     const me = { x: this.actor.x, y: this.actor.y };
     if (fx === undefined || fy === undefined || !this.netGhosts) return me;
-    const meAlive = !this.actor.isDead && !this.actor.isVictory;
+    const meAlive = !this.actor.isDead && !this.actor.isVictory && !this.actor.isDowned;
     let best: { x: number; y: number; id?: string } | null = meAlive ? me : null;
     let bestD = best ? Phaser.Math.Distance.Between(fx, fy, me.x, me.y) : Infinity;
     for (const g of this.netGhosts.peers()) {
+      if (g.down) continue;
       const d = Phaser.Math.Distance.Between(fx, fy, g.x, g.y);
       if (d < bestD) {
         bestD = d;
@@ -985,6 +1039,118 @@ const cam = this.cameras.main;
       }
     }
     return best ?? me;
+  }
+
+  /** เลือดหมดตอนออกล่าออนไลน์ = ล้มรอเพื่อน (ไม่ใช่จบทันที) · คนเดียว/ไม่ได้ต่อเน็ต = จบเหมือนเดิม */
+  private shouldGoDown(): boolean {
+    return this.netWorld && !this.tripEnded && net.status === 'online';
+  }
+
+  /** ล้ม/ฟื้น: ตัดสินจบทริป (host) · กล้องดูเพื่อนตอนเราล้ม · ฟื้นเพื่อนด้วยการกดค้าง */
+  private updateDownRevive(delta: number) {
+    const now = this.time.now;
+    const dp = this.netGhosts ? this.netGhosts.peers() : [];
+    this.downDiag.setText(
+      `ล้ม ${this.actor.isDowned ? 'ใช่' : 'ไม่'} · hook ${this.actor.host.onDown ? 'มี' : 'ไม่มี'} · ` +
+      `ล้มได้ ${this.shouldGoDown() ? 'ใช่' : 'ไม่'} · netWorld ${this.netWorld} · ` +
+      `เพื่อน ${dp.length} (ล้ม ${dp.filter((p) => p.down).length}) · ` +
+      `ฟื้นได้ ${this.reviveCandidate ? 'ใช่' : 'ไม่'} · จบเพราะ ${this.overWhy}`
+    );
+
+    if (this.actor.isDowned) {
+      if (this.downAt < 0) this.downAt = now;
+    } else {
+      this.downAt = -1;
+    }
+    // ต่อเน็ตหลุดตอนล้ม = ไม่มีใครมาฟื้นได้ จบทริปเอง
+    if (this.actor.isDowned && (!this.netWorld || net.status !== 'online')) {
+      this.overWhy = 'เน็ตหลุดตอนล้ม';
+      this.onPlayerDied();
+      return;
+    }
+    this.checkAllDown(now);
+    this.updateSpectate();
+    this.reviveCandidate = this.findDownedPeer();
+    this.updateRevive(delta);
+  }
+
+  /** host: เราล้มและเพื่อนทุกคนที่อยู่ในแมพก็ล้ม (หรือไม่มีเพื่อนเหลือ) = จบทริปของทุกคน */
+  private checkAllDown(now: number) {
+    if (!this.netWorld || net.role !== 'host' || this.tripEnded || !this.actor.isDowned) return;
+    if (now - this.downAt < DOWN_HOLD_MS) return;
+    const peers = this.netGhosts ? this.netGhosts.peers() : [];
+    if (peers.some((p) => !p.down)) return;
+    this.overWhy = 'host เช็กว่าล้มครบ';
+    this.netSync?.sendOver();
+    this.onPlayerDied();
+  }
+
+  /** เราล้ม: กล้องตามเพื่อนที่ยังไม่ล้มและใกล้ที่สุด · ฟื้นแล้วกลับมาตามตัวเรา */
+  private updateSpectate() {
+    const cam = this.cameras.main;
+    if (this.actor.isDowned) {
+      let best: { x: number; y: number } | null = null;
+      let bestD = Infinity;
+      for (const g of this.netGhosts ? this.netGhosts.peers() : []) {
+        if (g.down) continue;
+        const d = Phaser.Math.Distance.Between(this.actor.x, this.actor.y, g.x, g.y);
+        if (d < bestD) {
+          bestD = d;
+          best = g;
+        }
+      }
+      if (best) {
+        this.spectate.setPosition(best.x, best.y);
+        if (!this.spectating) {
+          cam.startFollow(this.spectate, true, 0.08, 0.08);
+          this.spectating = true;
+        }
+      }
+    } else if (this.spectating) {
+      cam.startFollow(this.actor.sprite, true, 0.08, 0.08);
+      this.spectating = false;
+    }
+  }
+
+  /** เพื่อนที่ล้มและอยู่ใกล้พอให้ฟื้น (เราต้องยังไม่ล้ม) */
+  private findDownedPeer(): { id: string; x: number; y: number } | null {
+    if (!this.netGhosts || this.tripEnded) return null;
+    if (this.actor.isDead || this.actor.isVictory || this.actor.isDowned) return null;
+    let best: { id: string; x: number; y: number } | null = null;
+    let bestD = REVIVE_RANGE;
+    for (const g of this.netGhosts.peers()) {
+      if (!g.down) continue;
+      const d = Phaser.Math.Distance.Between(this.actor.x, this.actor.y, g.x, g.y);
+      if (d <= bestD) {
+        bestD = d;
+        best = { id: g.id, x: g.x, y: g.y };
+      }
+    }
+    return best;
+  }
+
+  /** กดค้างปุ่มแอ็กชัน (หรือ E) ที่เพื่อนที่ล้ม ครบเวลา = ส่งคำสั่งฟื้น */
+  private updateRevive(delta: number) {
+    const g = this.reviveGfx;
+    g.clear();
+    const c = this.reviveCandidate;
+    const held = this.keyInteract.isDown || this.actionHeld;
+    if (!c || !held) {
+      this.reviveMs = 0;
+      return;
+    }
+    this.reviveMs += delta;
+    const p = Phaser.Math.Clamp(this.reviveMs / REVIVE_HOLD_MS, 0, 1);
+    g.lineStyle(4, 0x7dff9b, 0.9);
+    g.beginPath();
+    g.arc(c.x, c.y, 34, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * p, false);
+    g.strokePath();
+    if (this.reviveMs >= REVIVE_HOLD_MS) {
+      this.reviveMs = 0;
+      this.netSync?.sendRevive(c.id);
+      sfx.pickup();
+      showDamage(this, c.x, c.y - 50, 'ฟื้นเพื่อน!', '#7dff9b', 1000);
+    }
   }
 
   /** ตัวสุ่มสำหรับสร้างเนื้อหาแมพ: ออนไลน์ = seed เดียวกันทุกเครื่อง · เล่นคนเดียว = สุ่มปกติเหมือนเดิม */

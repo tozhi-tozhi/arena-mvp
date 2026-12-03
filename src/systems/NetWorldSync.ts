@@ -18,7 +18,7 @@ const HIT_KEEP_MS = 600; // แนบฮิตซ้ำกี่ ms (กัน�
 const SEEN_KEEP_MS = 5000; // จำเลขเหตุการณ์ที่เห็นแล้วกี่ ms
 const DMG_MAX = 2000;
 const BURN_MAX = 500;
-
+const HOST_LOST_MS = 2000; // host หลุดเกินนี้ = เครื่องเรารับช่วงคิดเอง
 interface MyHit {
   hid: number;
   i: number;
@@ -56,6 +56,15 @@ export class NetWorldSync {
   onDamage: ((amount: number, fx: number, fy: number) => void) | null = null;
   /** client: ตัวรับไฟไหม้ที่ host ส่งมา (ฉากตั้งให้เรียก actor.applyBurn) */
   onBurn: ((deltaMs: number) => void) | null = null;
+  /** client: host ประกาศจบทริป (ล้มครบทุกคน) */
+  onOver: (() => void) | null = null;
+  /** เราที่ล้มอยู่ถูกเพื่อนฟื้น */
+  onRevive: (() => void) | null = null;
+  private overSent: boolean = false;
+  /** client: host หลุดแล้วเรารับช่วงคิดเอง (ฉากตั้งให้ปลดกติกาออนไลน์) */
+  onTakeOver: (() => void) | null = null;
+  private lostAt: number = -1;
+  private tookOver: boolean = false;
   private hooked: boolean = false;
   private myHits: MyHit[] = [];
   private hitBase: number = Math.floor(Math.random() * 1000000000);
@@ -107,6 +116,18 @@ export class NetWorldSync {
         this.onBurnMsg(m);
         return;
       }
+      if (m && m.t === 'over') {
+        if (net.role === 'client' && this.onOver) this.onOver();
+        return;
+      }
+      if (m && m.t === 'rq') {
+        this.onReviveReq(m);
+        return;
+      }
+      if (m && m.t === 'rv') {
+        this.onReviveMsg(fromId, m);
+        return;
+      }
       if (this.prevHandler) this.prevHandler(fromId, m);
     };
     net.onMessage = this.handler;
@@ -141,6 +162,7 @@ export class NetWorldSync {
     if (this.gone) return;
     this.refreshLabel(now);
     this.pruneSeen(now);
+    this.watchHost(now);
     if (!net.role || net.status !== 'online') return;
     if (net.role === 'host') {
       this.send(now);
@@ -358,7 +380,92 @@ export class NetWorldSync {
     const d = Math.max(1, Math.min(BURN_MAX, Math.round(m.d)));
     if (this.onBurn) this.onBurn(d);
   }
+  // ---------------------------------------------------------------
+  // จบทริปเมื่อล้มครบ (host ตัดสิน) + ฟื้นเพื่อน
+  // ---------------------------------------------------------------
+  /** host: ล้มครบทุกคนแล้ว ประกาศให้ทุกคนจบทริป (แนบซ้ำเผื่อแพ็กเก็ตหาย) */
+  sendOver() {
+    if (this.gone || net.role !== 'host' || this.overSent) return;
+    this.overSent = true;
+    const msg = { t: 'over' };
+    net.broadcast(msg);
+    for (const ms of [120, 350, 800]) {
+      this.scene.time.delayedCall(ms, () => {
+        if (!this.gone) net.broadcast(msg);
+      });
+    }
+  }
 
+  /** ฟื้นเพื่อนที่ล้ม (targetId = peer id ของเขา) — host ส่งตรง · client ฝากผ่าน host · แนบซ้ำ 3 ครั้ง */
+  sendRevive(targetId: string) {
+    if (this.gone) return;
+    const isHost = net.role === 'host';
+    const msg = { t: isHost ? 'rv' : 'rq', id: ++this.dmgSeq, to: targetId };
+    const go = () => {
+      if (this.gone) return;
+      if (isHost) net.sendTo(targetId, msg);
+      else net.sendHost(msg);
+    };
+    go();
+    this.scene.time.delayedCall(70, go);
+    this.scene.time.delayedCall(160, go);
+  }
+
+  /** host: client ขอฟื้นใคร — ถ้าเป็นตัว host เองฟื้นตรง ๆ ไม่งั้นส่งต่อให้เจ้าของ */
+  private onReviveReq(m: any) {
+    if (net.role !== 'host' || !Number.isFinite(m.id) || typeof m.to !== 'string') return;
+    if (m.to === net.myId) {
+      this.applyRevive(`req:${m.id}`);
+      return;
+    }
+    net.sendTo(m.to, { t: 'rv', id: m.id, to: m.to });
+  }
+
+  /** ผู้เล่นที่ล้ม: รับคำสั่งฟื้น */
+  private onReviveMsg(from: string, m: any) {
+    if (net.role !== 'client' || !Number.isFinite(m.id)) return;
+    this.applyRevive(`${from}:r${m.id}`);
+  }
+
+  private applyRevive(key: string) {
+    if (this.seen.has(key)) return;
+    this.seen.set(key, this.scene.time.now);
+    if (this.onRevive) this.onRevive();
+  }
+
+  /** client: ติดตามว่า host ยังอยู่ไหม — หลุดเกิน 2 วินาที = เรารับช่วงคิดเอง */
+  private watchHost(now: number) {
+    if (net.role !== 'client' || this.tookOver) return;
+    if (net.status === 'online') {
+      this.lostAt = -1;
+      return;
+    }
+    if (net.status !== 'failed') return;
+    if (this.lostAt < 0) this.lostAt = now;
+    if (now - this.lostAt < HOST_LOST_MS) return;
+    this.tookOver = true;
+    this.takeOver();
+  }
+
+  /** ตัวแทะและบอสที่เคย "ตาม" host เปลี่ยนเป็นตัวที่คิดเอง */
+  private takeOver() {
+    for (const s of this.getMinions()) {
+      try {
+        if (s.minion.isAlive) s.minion.takeOver();
+      } catch (err) {
+        this.fail(err);
+      }
+    }
+    for (const s of this.getBosses()) {
+      try {
+        if (s.boss.isAlive) s.boss.takeOver();
+      } catch (err) {
+        this.fail(err);
+      }
+    }
+    this.myHits = [];
+    if (this.onTakeOver) this.onTakeOver();
+  }
   private pruneSeen(now: number) {
     if (now - this.seenPruneAt < 1000) return;
     this.seenPruneAt = now;
@@ -376,7 +483,7 @@ export class NetWorldSync {
     const n = this.getMinions().length;
     const nb = this.getBosses().length;
     if (!net.role || net.status !== 'online') {
-      this.label.setText('ซิงก์: ไม่ได้ออนไลน์');
+      this.label.setText(this.tookOver ? 'ซิงก์: host หลุด · เล่นต่อคนเดียว' : 'ซิงก์: ไม่ได้ออนไลน์');
     } else if (net.role === 'host') {
       this.label.setText(
         `ซิงก์ host · ส่ง ${this.sent} · แทะ ${n} บอส ${nb} · ฮิตรับ ${this.hitsGot} · ดาเมจส่ง ${this.dmgSent} · พลาด ${this.err}`

@@ -323,6 +323,18 @@ export class Minion {
       g.fillCircle(this.lockX, this.lockY, MINION.hitRadius * p);
     }
   }
+
+  /** host หลุด: เครื่องเรารับช่วงเป็นผู้คิดเอง (เล่นคนเดียวต่อ) — เริ่มจากท่าสงบ ไม่ทำท่าค้างจากแพ็กเก็ตสุดท้าย */
+  takeOver() {
+    if (!this.follow || this.dead) return;
+    this.follow = false;
+    this.gfx.clear();
+    this.home = { x: this.sprite.x, y: this.sprite.y };
+    this.state = this.netState === 'chase' ? 'chase' : 'wander';
+    this.timer = 0;
+    this.sprite.setVelocity(0);
+    this.sprite.body.setImmovable(false);
+  }
   /** ล้างทิ้งตอนเปลี่ยนแอเรีย — ไม่ดรอปของ ไม่เรียก onDeath */
   destroy() {
     if (this.dead) return;

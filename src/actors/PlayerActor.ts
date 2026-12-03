@@ -80,6 +80,8 @@ export interface PlayerActorHost {
   onDeathShown(): void;
   /** ฉากที่ไม่มีการต่อสู้ (ฐาน) ตั้ง true — ปุ่ม J/K ของโหมดคีย์บอร์ดจะไม่ออกท่า (กันชนปุ่มลัด) */
   suppressKeyCombat?: boolean;
+  /** เลือดหมดแล้ว — ฉากตอบ true = ให้ "ล้ม" รอเพื่อนฟื้น (ฉากตัดสินเองว่าจบเมื่อไร) · ไม่ใส่/false = ตายจบเหมือนเดิม */
+  onDown?(): boolean;
 }
 
 export class PlayerActor {
@@ -135,7 +137,8 @@ export class PlayerActor {
   private kit!: CharacterKit;
   buffText: any;
   vanished: boolean = false;
-
+  /** ล้มรอเพื่อนฟื้น (ไม่ใช่ตาย: isDead ยังเป็น false) */
+  isDowned: boolean = false;
   facing = new Phaser.Math.Vector2(1, 0);
   private hitStopUntil: number = 0;
 
@@ -357,7 +360,7 @@ get hp(): number {
 
 /** ฟื้นเลือดจากภายนอก (จุดฟื้นเลือดในแมพ) — คืนจำนวนที่ฟื้นจริง */
 heal(n: number): number {
-  if (this.isDead || this.isVictory) return 0;
+  if (this.isDead || this.isVictory || this.isDowned) return 0;
   const before = this.playerHP;
   this.playerHP = Math.min(this.maxPlayerHP, this.playerHP + n);
   const gained = this.playerHP - before;
@@ -413,6 +416,12 @@ heal(n: number): number {
     this.skillPressed = false;
 
     if (this.isDead && this.clips.ready) this.updateClip(this.time.now);
+    if (this.isDowned) {
+      this.sprite.setVelocity(0);
+      if (this.clips.ready) this.updateClip(this.time.now);
+      return;
+    }
+
     if (this.isDead || this.isVictory) return;
 
     const now = this.time.now;
@@ -652,7 +661,7 @@ heal(n: number): number {
   /** บอส/มอนสเตอร์ตีผู้เล่น — ฉากส่งต่อมาจาก hooks.onHitTarget */
   takeDamage(amount: number, fromX: number, fromY: number) {
     const player = this.sprite;
-    if (this.isDead || this.isVictory || this.isInvincible || this.skillInvincible) return;
+    if (this.isDead || this.isVictory || this.isInvincible || this.skillInvincible || this.isDowned) return;
 
     if (this.shield) {
       this.shield = false;
@@ -718,8 +727,58 @@ heal(n: number): number {
       if (!this.isDead) player.setAlpha(1);
     });
   }
+  /** ล้ม: ไม่ใช่ตาย — ค้างท่านอนรอเพื่อนฟื้น */
+  private goDown() {
+    this.isDowned = true;
+    this.combo.reset();
+    this.comboGfx.clear();
+    this.interruptActions();
+    this.burnLevel = 0;
+    this.sprite.setAlpha(1);
+    this.sprite.setVelocity(0);
+    this.shieldRing.setVisible(false);
+    burst(this.scene, this.sprite.x, this.sprite.y, 0xff3333, 16, 70, 7);
+    if (this.clips.ready) {
+      this.playClip('knock', 130, false);
+    } else {
+      this.sprite.clearTint();
+      this.sprite.setTint(0x555555);
+    }
+  }
 
+  /** เพื่อนฟื้นให้: เลือดกลับตามสัดส่วน + อมตะชั่วครู่ */
+  revive(fraction: number) {
+    if (!this.isDowned) return;
+    this.isDowned = false;
+    this.playerHP = Math.max(1, Math.round(this.maxPlayerHP * fraction));
+    this.hud.update(this.playerHP);
+    this.sprite.clearTint();
+    this.applyBaseTint();
+    this.sprite.setAlpha(1);
+    this.hitStopUntil = 0;
+    this.isInvincible = true;
+    this.tweens.add({ targets: this.sprite, alpha: 0.4, duration: 90, yoyo: true, repeat: 7 });
+    this.time.delayedCall(1500, () => {
+      this.isInvincible = false;
+      if (!this.isDead) this.sprite.setAlpha(1);
+    });
+    if (this.clips.ready) this.playClip('idle', 1000, true);
+    showDamage(this.scene, this.sprite.x, this.sprite.y - 20, '+' + this.playerHP, '#66ff88');
+  }
+
+  /** ล้มครบทุกคน = จบจริง (ฉากเรียก) */
+  finishDown() {
+    if (!this.isDowned) return;
+    this.isDowned = false;
+    this._isDead = true;
+    this.sprite.setVelocity(0);
+  }
   private die() {
+    // ออกล่าออนไลน์: เลือดหมด = ล้มรอเพื่อนฟื้น (ฉากตัดสิน) · ไม่งั้นจบเหมือนเดิม
+    if (this.host.onDown && this.host.onDown()) {
+      this.goDown();
+      return;
+    }
     this._isDead = true;
     this.combo.reset();
     this.comboGfx.clear();
@@ -1068,6 +1127,7 @@ private getAimDir(): Phaser.Math.Vector2 {
   }
 
   healPlayer(n: number) {
+    if (this.isDowned) return;
     const before = this.playerHP;
     this.playerHP = Math.min(this.maxPlayerHP, this.playerHP + n);
     const gained = this.playerHP - before;
@@ -1134,7 +1194,7 @@ private getAimDir(): Phaser.Math.Vector2 {
 
   /** บอสส่งความร้อนมา (ไฟของภัสมะ) — ฉากส่งต่อจาก hooks.onBurn */
   applyBurn(delta: number) {
-    if (this.isDead || this.isVictory || this.skillInvincible) return;
+    if (this.isDead || this.isVictory || this.skillInvincible || this.isDowned) return;
     const now = this.time.now;
     if (now < this.burnImmuneUntil) return;
     this.burnLastInFire = now;
@@ -1192,7 +1252,7 @@ private getAimDir(): Phaser.Math.Vector2 {
   }
 
   private burnDamage(n: number) {
-    if (this.isDead || this.isVictory || this.skillInvincible) return;
+    if (this.isDead || this.isVictory || this.skillInvincible || this.isDowned) return;
     this.perks.onPlayerHurt();
     this.playerHP = Math.max(0, this.playerHP - n);
     this.hud.update(this.playerHP);

@@ -129,7 +129,14 @@ export class MayaBoss extends BossBase {
     this.resetScale();
     this.enterRecover(1200);
   }
-
+  protected onTakeOver() {
+    if (this.rage) this.pool = ['vanish', 'triangles'];
+    this.sprite.setAlpha(1);
+    this.sprite.body.enable = true;
+    this.shadowVisible = true;
+    this.resetScale();
+    this.enterChase();
+  }
   protected onDie() {
     this.clearClones(false);
     this.zones = [];

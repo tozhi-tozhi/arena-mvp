@@ -3,7 +3,7 @@
 // หน้าที่: โชว์สไปรต์ + เงา + ป้ายชื่อ แล้วเล่นคลิปตามข้อมูลสถานะที่ส่งมา
 import Phaser from 'phaser';
 import { DEPTH, SPRITE_SCALE } from '../config';
-import { makeShadow, syncShadow } from '../systems/effects';
+import { makeShadow, syncShadow, showDamage } from '../systems/effects';
 import { ClipSet } from '../systems/ClipSet';
 import { CHARACTERS, type CharacterDef, type CharacterId } from '../data/characters';
 
@@ -31,6 +31,11 @@ export interface GhostState {
   sc?: string;
   /** ยืนในวงประตูสู่โลกอยู่ = พร้อมออกล่า (เฉพาะฉากฐาน) */
   ready?: boolean;
+  /** ล้มรอเพื่อนฟื้นอยู่ */
+  dn?: boolean;
+  /** เลือดปัจจุบัน/สูงสุด — ไว้โชว์หลอดเลือดเหนือหัวและเลขดาเมจที่เพื่อนเห็น */
+  hp?: number;
+  mhp?: number;
 }
 
 export class RemotePlayer {
@@ -50,9 +55,17 @@ export class RemotePlayer {
   private clipStartAt: number = 0;
   private clipMs: number | number[] = 0;
   private remoteTex: string = '';
+  private baseName: string = '';
+  private downShown: boolean = false;
+  private bar: Phaser.GameObjects.Graphics;
+  private hp: number = -1;
+  private maxHp: number = 0;
+  private hpChangedAt: number = -100000;
 
   constructor(scene: Phaser.Scene, x: number, y: number, charId: CharacterId, name: string) {
     this.scene = scene;
+    this.baseName = name;
+
     this.character = CHARACTERS[charId];
     this.clips = new ClipSet(scene, charId);
     this.targetX = x;
@@ -93,7 +106,7 @@ export class RemotePlayer {
       })
       .setOrigin(0.5, 1)
       .setDepth(DEPTH.PLAYER + 1);
-
+    this.bar = scene.add.graphics().setDepth(DEPTH.PLAYER + 1);
     if (this.clips.ready) this.clips.play('idle', 1000, scene.time.now);
     this.placeLabel();
   }
@@ -118,6 +131,33 @@ export class RemotePlayer {
     this.targetY = s.y;
     this.sprite.setFlipX(s.flip);
     this.remoteTex = s.tex ?? '';
+
+    if (typeof s.hp === 'number' && typeof s.mhp === 'number' && s.mhp > 0) {
+      const hp = Math.max(0, Math.round(s.hp));
+      if (this.hp >= 0 && hp !== this.hp) {
+        this.hpChangedAt = now;
+        const diff = hp - this.hp;
+        showDamage(
+          this.scene,
+          this.sprite.x,
+          this.sprite.y - this.sprite.displayHeight / 2 - 18,
+          diff < 0 ? String(diff) : '+' + diff,
+          diff < 0 ? '#ff7a7a' : '#7dff9b'
+        );
+      }
+      this.hp = hp;
+      this.maxHp = s.mhp;
+    }
+    const dn = s.dn === true;
+    if (dn !== this.downShown) {
+      this.downShown = dn;
+      this.label.setText(dn ? `${this.baseName} (ล้ม)` : this.baseName);
+      if (!this.clips.ready) {
+        this.sprite.clearTint();
+        this.sprite.setTint(dn ? 0x555555 : this.character.tint);
+      }
+    }
+
     // เริ่มคลิปใหม่เมื่อชื่อเปลี่ยน หรือ clipSeq เปลี่ยน (เล่นคลิปเดิมซ้ำ)
     if (s.clipSeq !== this.lastSeq || s.clip !== this.lastClip) {
       this.lastSeq = s.clipSeq;
@@ -162,12 +202,32 @@ export class RemotePlayer {
     return this.clips.frameKeyAt(now);
   }
   private placeLabel() {
-    this.label.setPosition(this.sprite.x, this.sprite.y - this.sprite.displayHeight / 2 - 6);
+    const top = this.sprite.y - this.sprite.displayHeight / 2;
+    const now = this.scene.time.now;
+    // หลอดเลือดเพื่อน: โชว์เมื่อเลือดไม่เต็ม หรือเพิ่งเปลี่ยนใน 3 วินาที
+    const showBar = this.maxHp > 0 && (this.hp < this.maxHp || now - this.hpChangedAt < 3000);
+    const g = this.bar;
+    g.clear();
+    if (showBar) {
+      const w = 46;
+      const h = 6;
+      const x = this.sprite.x - w / 2;
+      const y = top - 12;
+      const ratio = Math.max(0, Math.min(1, this.hp / this.maxHp));
+      g.fillStyle(0x000000, 0.75);
+      g.fillRect(x - 1, y - 1, w + 2, h + 2);
+      if (ratio > 0) {
+        g.fillStyle(ratio <= 0.34 ? 0xff5a3a : 0x7dff9b, 1);
+        g.fillRect(x, y, Math.max(1, w * ratio), h);
+      }
+    }
+    this.label.setPosition(this.sprite.x, top - (showBar ? 16 : 6));
   }
 
   destroy() {
     this.sprite.destroy();
     this.label.destroy();
+    this.bar.destroy();
     if (this.shadow && this.shadow.destroy) this.shadow.destroy();
   }
 }

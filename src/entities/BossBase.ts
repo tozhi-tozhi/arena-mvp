@@ -252,7 +252,21 @@ takeDamage(amount: number) {
     this.gfx.destroy();
     this.hooks.onDeath(this);
   }
+  /** host หลุด: เครื่องเรารับช่วงเป็นผู้คิดเอง (เล่นคนเดียวต่อ) */
+  takeOver() {
+    if (!this.follow || this.dead) return;
+    this.follow = false;
+    this.gfx.clear();
+    this.sprite.setVelocity(0);
+    this.sprite.setAngle(0);
+    this.resetTint();
+    this.damageMult = 1;
+    this.targetable = true;
+    this.onTakeOver();
+  }
 
+  /** บอสแต่ละตัวรีเซ็ตสมองตัวเองให้เริ่มจากท่าสงบ (ค่าเริ่มต้น: ไม่มี) */
+  protected onTakeOver(): void {}
   /** ลบทิ้งทันที (เปลี่ยนแอเรีย/ล้างฉาก) — ไม่ดรอปของ ไม่เรียก onDeath
       และให้บอสเก็บของส่วนตัวก่อน (เช่น ร่างปลอมของมายา) ผ่าน onDie() */
   destroy(): void {

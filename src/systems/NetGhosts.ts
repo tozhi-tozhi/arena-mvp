@@ -86,10 +86,12 @@ export class NetGhosts {
     net.onMessage = (fromId, m) => this.onMessage(fromId, m);
     setNetFxSink((e) => this.recordFx(e));
   }
-  /** ตำแหน่งผู้เล่นคนอื่นที่เห็นอยู่ในฉากนี้ (host ใช้ให้ตัวแทะเล็ง) */
-  peers(): { id: string; x: number; y: number }[] {
-    const out: { id: string; x: number; y: number }[] = [];
-    for (const [id, g] of this.ghosts) out.push({ id, x: g.x, y: g.y });
+  /** ตำแหน่งผู้เล่นคนอื่นที่เห็นอยู่ในฉากนี้ (down = ล้มอยู่) — host ใช้ให้ตัวแทะ/บอสเล็ง · ฉากใช้หาคนที่ต้องฟื้น */
+  peers(): { id: string; x: number; y: number; down: boolean }[] {
+    const out: { id: string; x: number; y: number; down: boolean }[] = [];
+    for (const [id, g] of this.ghosts) {
+      out.push({ id, x: g.x, y: g.y, down: this.entries.get(id)?.s.dn === true });
+    }
     return out;
   }
   /** จำนวนตัวผีจากเน็ตที่แสดงอยู่ */
@@ -169,7 +171,10 @@ export class NetGhosts {
       // ตัวละครที่ยังไม่มีคลิป (ลูมิ): ส่งชื่อภาพที่สไปรต์โชว์อยู่ตอนนี้ ตัวผีโชว์ตาม
       tex: c.ready ? undefined : this.actor.sprite.texture.key,
       sc: this.tag,
-      ready: this.readyFlag
+      ready: this.readyFlag,
+      dn: this.actor.isDowned,
+      hp: Math.round(this.actor.hp),
+      mhp: this.actor.maxPlayerHP
     };
   }
 

@@ -218,6 +218,16 @@ export class PhasamaBoss extends BossBase {
       g.strokePath();
     }
   }
+
+  protected onTakeOver() {
+    // โหมดตามไม่เคยรัน onRage — ถ้า host คลั่งไปแล้ว ต้องเพิ่มท่าลูกข่างเอง
+    if (this.rage && !this.pool.includes('spin')) this.pool.push('spin');
+    this.setPivot(false);
+    this.sprite.setAngle(0);
+    if (!this.useFrames) this.setBall(false);
+    this.play(this.idleStep());
+    this.enterChase();
+  }
   // รัศมีอิงความกว้างที่กำหนด ไม่ใช่ขนาดผืนผ้าใบของรูป
   protected get radius(): number {
     return this.def.displayWidth * 0.4;
