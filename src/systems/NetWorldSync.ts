@@ -23,7 +23,8 @@ interface MyHit {
   hid: number;
   i: number;
   d: number;
-  boss: boolean;
+  /** 0 ตัวแทะ · 1 บอส · 2 ร่างปลอมของบอส (d = ลำดับร่าง) */
+  kind: number;
   at: number;
 }
 
@@ -61,6 +62,18 @@ export class NetWorldSync {
   /** เราที่ล้มอยู่ถูกเพื่อนฟื้น */
   onRevive: (() => void) | null = null;
   private overSent: boolean = false;
+  // ---------- ลูท: host ตัดสินว่าใครเก็บของชิ้นนั้นได้ก่อน ----------
+  /** host: ฉากตั้งให้สร้างรายการของที่ตกใหม่ + เลขของพื้นแมพที่ถูกเก็บแล้ว */
+  itemSnap: (() => { d: any[]; gc: number[] }) | null = null;
+  /** host: เพื่อนขอเก็บของ (ฉากตัดสินใครมาก่อน) */
+  onPickReq: ((from: string, id: number) => void) | null = null;
+  /** client: host ประกาศว่าของ id ถูก by เก็บไปแล้ว */
+  onGone: ((id: number, by: string) => void) | null = null;
+  /** client: รายการของที่ host ส่งมา */
+  onItemList: ((d: any[], gc: number[]) => void) | null = null;
+  private itemSeq: number = 0;
+  private lastItemQ: number = -1;
+  private lastItemAt: number = 0;
   /** client: host หลุดแล้วเรารับช่วงคิดเอง (ฉากตั้งให้ปลดกติกาออนไลน์) */
   onTakeOver: (() => void) | null = null;
   private lostAt: number = -1;
@@ -128,6 +141,18 @@ export class NetWorldSync {
         this.onReviveMsg(fromId, m);
         return;
       }
+      if (m && m.t === 'pk') {
+        this.onPickMsg(fromId, m);
+        return;
+      }
+      if (m && m.t === 'gone') {
+        this.onGoneMsg(fromId, m);
+        return;
+      }
+      if (m && m.t === 'it') {
+        this.onItemsMsg(m);
+        return;
+      }
       if (this.prevHandler) this.prevHandler(fromId, m);
     };
     net.onMessage = this.handler;
@@ -167,6 +192,7 @@ export class NetWorldSync {
     if (net.role === 'host') {
       this.send(now);
       this.flushBurn(now);
+      this.sendItems(now);
     } else {
       if (!this.hooked) this.bindHits();
       this.apply();
@@ -277,15 +303,16 @@ export class NetWorldSync {
     if (ms.length === 0 && bs.length === 0) return;
     this.hooked = true;
     ms.forEach((s, i) => {
-      s.minion.onNetHit = (d: number) => this.recordHit(i, d, false);
+      s.minion.onNetHit = (d: number) => this.recordHit(i, d, 0);
     });
     bs.forEach((s, i) => {
-      s.boss.onNetHit = (d: number) => this.recordHit(i, d, true);
+      s.boss.onNetHit = (d: number) => this.recordHit(i, d, 1);
+      s.boss.onNetDecoy = (k: number) => this.recordHit(i, k, 2);
     });
   }
 
-  private recordHit(i: number, d: number, boss: boolean) {
-    this.myHits.push({ hid: this.hitBase + ++this.hitSeq, i, d, boss, at: this.scene.time.now });
+  private recordHit(i: number, d: number, kind: number) {
+    this.myHits.push({ hid: this.hitBase + ++this.hitSeq, i, d, kind, at: this.scene.time.now });
     this.hitsSent++;
   }
 
@@ -295,7 +322,7 @@ export class NetWorldSync {
     if (this.myHits.length === 0) return;
     if (this.lastHitSendAt >= 0 && now - this.lastHitSendAt < SEND_EVERY_MS) return;
     this.lastHitSendAt = now;
-    net.sendHost({ t: 'mh', h: this.myHits.map((h) => ({ k: h.hid, i: h.i, d: h.d, b: h.boss ? 1 : 0 })) });
+    net.sendHost({ t: 'mh', h: this.myHits.map((h) => ({ k: h.hid, i: h.i, d: h.d, b: h.kind })) });
   }
 
   /** host: รับฮิตของเพื่อน แล้วใช้ takeHit/takeDamage ของจริง (ลดเลือด/ตาย/ดรอป ทำที่ host) */
@@ -312,7 +339,13 @@ export class NetWorldSync {
       const idx = Math.round(h.i);
       const dmg = Math.max(1, Math.min(DMG_MAX, Math.round(h.d)));
       try {
-        if (h.b === 1) {
+        if (h.b === 2) {
+          // เพื่อนตีร่างปลอมของมายา: host แตกร่างจริง (สามเหลี่ยมลงโทษวางที่ host ตามกติกาเดิม)
+          const s = bosses[idx];
+          if (!s || !s.boss.isAlive) continue;
+          this.hitsGot++;
+          s.boss.hitDecoy(Math.round(h.d));
+        } else if (h.b === 1) {
           const s = bosses[idx];
           if (!s || !s.boss.isAlive) continue;
           this.hitsGot++;
@@ -465,6 +498,66 @@ export class NetWorldSync {
     }
     this.myHits = [];
     if (this.onTakeOver) this.onTakeOver();
+  }
+
+  // ---------------------------------------------------------------
+  // ลูท
+  // ---------------------------------------------------------------
+  /** host: ส่งรายการของที่ตกใหม่ + ของพื้นแมพที่ถูกเก็บแล้ว ทุก 250 ms (ส่งครบทุกครั้ง กันแพ็กเก็ตหาย) */
+  private sendItems(now: number) {
+    if (!this.itemSnap || now - this.lastItemAt < 250) return;
+    this.lastItemAt = now;
+    if (net.openPeerIds().length === 0) return;
+    const s = this.itemSnap();
+    net.broadcast({ t: 'it', q: ++this.itemSeq, d: s.d, gc: s.gc });
+  }
+
+  /** client: ขอเก็บของ id (แนบซ้ำ 3 ครั้ง ตัดซ้ำที่ host) */
+  sendPick(id: number) {
+    if (this.gone || net.role !== 'client') return;
+    const msg = { t: 'pk', id };
+    net.sendHost(msg);
+    this.scene.time.delayedCall(70, () => {
+      if (!this.gone) net.sendHost(msg);
+    });
+    this.scene.time.delayedCall(160, () => {
+      if (!this.gone) net.sendHost(msg);
+    });
+  }
+
+  /** host: ประกาศว่าของ id ถูก by เก็บไปแล้ว (แนบซ้ำ 3 ครั้ง ตัดซ้ำที่ปลายทาง) */
+  sendGone(id: number, by: string) {
+    if (this.gone || net.role !== 'host') return;
+    const msg = { t: 'gone', id, by };
+    net.broadcast(msg);
+    this.scene.time.delayedCall(70, () => {
+      if (!this.gone) net.broadcast(msg);
+    });
+    this.scene.time.delayedCall(160, () => {
+      if (!this.gone) net.broadcast(msg);
+    });
+  }
+
+  private onPickMsg(from: string, m: any) {
+    if (net.role !== 'host' || !Number.isFinite(m.id)) return;
+    const key = `${from}:p${m.id}`;
+    if (this.seen.has(key)) return;
+    this.seen.set(key, this.scene.time.now);
+    if (this.onPickReq) this.onPickReq(from, Math.round(m.id));
+  }
+
+  private onGoneMsg(from: string, m: any) {
+    if (net.role !== 'client' || !Number.isFinite(m.id) || typeof m.by !== 'string') return;
+    const key = `${from}:g${m.id}`;
+    if (this.seen.has(key)) return;
+    this.seen.set(key, this.scene.time.now);
+    if (this.onGone) this.onGone(Math.round(m.id), m.by);
+  }
+
+  private onItemsMsg(m: any) {
+    if (net.role !== 'client' || !Number.isFinite(m.q) || m.q <= this.lastItemQ) return;
+    this.lastItemQ = m.q;
+    if (this.onItemList) this.onItemList(Array.isArray(m.d) ? m.d : [], Array.isArray(m.gc) ? m.gc : []);
   }
   private pruneSeen(now: number) {
     if (now - this.seenPruneAt < 1000) return;

@@ -18,8 +18,8 @@ import { showEndScreen } from '../ui/GameOverScreen';
 import { loadPixelFx } from '../systems/pixelFx';
 import { sfx } from '../systems/sfx';
 import { saveGame } from '../systems/SaveGame';
-import { DroppedItem } from '../entities/DroppedItem';
-import { rollGroundLoot, rollBossDrops, LOOT_TABLE } from '../data/loot';
+import { DroppedItem, type ItemSource } from '../entities/DroppedItem';
+import { rollGroundLoot, rollBossDrops, LOOT_TABLE, type DroppedLoot } from '../data/loot';
 import { RARITY, RARITY_IDS } from '../data/rarity';
 import { pouch } from '../systems/Pouch';
 import { huntSession } from '../systems/HuntSession';
@@ -61,6 +61,8 @@ const REVIVE_RANGE = 90; // ระยะที่ฟื้นเพื่อน�
 const REVIVE_HOLD_MS = 2000; // กดค้างนานเท่านี้ถึงฟื้น
 const REVIVE_HP = 0.3; // เลือดหลังฟื้น (สัดส่วน)
 const DOWN_HOLD_MS = 1600; // ล้มครบแล้วค้างท่านอนก่อนขึ้นหน้าจบ
+const ITEM_SOURCES: ItemSource[] = ['ground', 'minion', 'boss', 'seal', 'other'];
+
 export class WorldScene extends Phaser.Scene {
   private actor!: PlayerActor;
   private uiCam!: UiCamera;
@@ -82,7 +84,11 @@ export class WorldScene extends Phaser.Scene {
 
   private spectate!: Phaser.GameObjects.Rectangle;
   private spectating = false;
-
+  // ลูทออนไลน์
+  private dropSeq = 0; // host: เลขของที่ตกใหม่ (เริ่มที่ 1000)
+  private groundTaken: number[] = []; // host: เลขของพื้นแมพที่ถูกเก็บแล้ว
+  private goneIds = new Set<number>(); // client: เลขของที่รู้แล้วว่าถูกเก็บ (กันสร้างซ้ำ)
+  private pickPending = new Map<number, number>(); // client: ของที่ขอเก็บไปแล้วรอ host ตอบ
   private items: DroppedItem[] = [];
   private pouchText!: Phaser.GameObjects.Text;
   private lastPouchLabel = '';
@@ -144,6 +150,11 @@ export class WorldScene extends Phaser.Scene {
     this.netWorld = !!net.role && net.status === 'online' && net.mode === 'world' && net.started;
     this.items = [];
     this.lastPouchLabel = '';
+    this.dropSeq = 0;
+    this.groundTaken = [];
+    this.goneIds = new Set<number>();
+    this.pickPending = new Map<number, number>();
+
     this.isTransitioning = false;
     this.nextGateUnlocked = false;
     this.activeBossHud = null;
@@ -231,7 +242,9 @@ const cam = this.cameras.main;
         const a = (i / GROUND_LOOT_PER_SPOT) * Math.PI * 2 + lootRng() * 0.6;
         const ix = spot.x + Math.cos(a) * 32;
         const iy = spot.y + Math.sin(a) * 32;
-        this.items.push(new DroppedItem(this, ix, iy, rollGroundLoot(lootRng, this.scaling.rareBonus), 'ground'));
+        const gi = new DroppedItem(this, ix, iy, rollGroundLoot(lootRng, this.scaling.rareBonus), 'ground');
+        if (this.netWorld) gi.netId = this.items.length; // เลขตามลำดับสร้าง ตรงกันทุกเครื่องเพราะแมพมาจาก seed เดียว
+        this.items.push(gi);
       }
     }
 
@@ -423,6 +436,10 @@ const cam = this.cameras.main;
         this.netWorld = false; // เล่นคนเดียวต่อ: ปลดกติกาออนไลน์ (ตายแล้วจบเหมือนเดิม · ข้ามแอเรียได้)
         showDamage(this, this.actor.x, this.actor.y - 70, 'host หลุด — เล่นต่อคนเดียว', '#ffd166', 2500);
       };
+      sync.itemSnap = () => this.itemSnapshot();
+      sync.onPickReq = (from, id) => this.onPickRequest(from, id);
+      sync.onGone = (id, by) => this.takeNetItem(id, by);
+      sync.onItemList = (d, gc) => this.onItemList(d, gc);
       this.netSync = sync;
     }
     this.reviveGfx = this.add.graphics().setDepth(DEPTH.PLAYER + 2);
@@ -613,6 +630,10 @@ const cam = this.cameras.main;
   }
 
   private openSealMinigame() {
+    if (this.netWorld && net.role === 'client') {
+      showDamage(this, this.actor.x, this.actor.y - 60, 'ผนึกเปิดได้เฉพาะ host (รอบหน้าเปิดร่วมกันได้)', '#bbbbbb', 1600);
+      return;
+    }
     const cache = this.quest.cache!;
     this.pouchPanel.close();
     this.minigame = new SealMinigame(this, (success) => {
@@ -626,14 +647,14 @@ const cam = this.cameras.main;
           const highPool = RARITY_IDS.filter((r) => RARITY[r].order >= SEAL.rewardMinOrder);
           const rarity = Math.random() < 0.12 * this.scaling.rareBonus ? 'legendary' : highPool[0];
           const a = (i / SEAL.rewardCount) * Math.PI * 2 + Math.random() * 0.5;
-          this.items.push(new DroppedItem(this, cache.x + Math.cos(a) * 44, cache.y + Math.sin(a) * 44, { ...base, rarity }, 'seal'));
+          this.spawnItem(cache.x + Math.cos(a) * 44, cache.y + Math.sin(a) * 44, { ...base, rarity }, 'seal');
         }
         showRarityBanner(this, cache.x, cache.y - 70, 'epic', 'ผนึกแตก — ของมีค่าคายออกมา');
       } else {
         cache.breakSeal();
         this.actor.takeDamage(SEAL.trapDamage, cache.x, cache.y);
         const a = Math.random() * Math.PI * 2;
-        this.items.push(new DroppedItem(this, cache.x + Math.cos(a) * 40, cache.y + Math.sin(a) * 40, rollGroundLoot(Math.random, this.scaling.rareBonus), 'seal'));
+        this.spawnItem(cache.x + Math.cos(a) * 40, cache.y + Math.sin(a) * 40, rollGroundLoot(Math.random, this.scaling.rareBonus), 'seal');
         showDamage(this, cache.x, cache.y - 50, 'ผนึกสะท้อน!', '#ff8a7a', 1200);
         sfx.sealBackfire();
       }
@@ -710,7 +731,7 @@ const cam = this.cameras.main;
         const dist = 40 + Math.random() * 20;
         const ix = boss.sprite.x + Math.cos(angle) * dist;
         const iy = boss.sprite.y + Math.sin(angle) * dist;
-        this.items.push(new DroppedItem(this, ix, iy, drops[i], 'boss'));
+        this.spawnItem(ix, iy, drops[i], 'boss');
       }
     }
   }
@@ -723,7 +744,7 @@ const cam = this.cameras.main;
     }
     if (Math.random() < MINION.dropChance) {
       const loot = rollGroundLoot(Math.random, this.scaling.rareBonus);
-      this.items.push(new DroppedItem(this, minion.sprite.x, minion.sprite.y, loot, 'minion'));
+      this.spawnItem(minion.sprite.x, minion.sprite.y, loot, 'minion');
     }
   }
 
@@ -790,6 +811,29 @@ const cam = this.cameras.main;
       .filter((it) => !it.isCollected && Phaser.Math.Distance.Between(it.sprite.x, it.sprite.y, px, py) <= 50)
       .sort((a, b) => Phaser.Math.Distance.Between(a.sprite.x, a.sprite.y, px, py) - Phaser.Math.Distance.Between(b.sprite.x, b.sprite.y, px, py));
     if (near.length === 0) return false;
+
+    // เพื่อนในห้องออนไลน์: ขอ host ตัดสิน (ใครมาก่อนได้) · ของเข้าถุงเมื่อ host ประกาศว่าเราได้
+    if (this.netWorld && net.role === 'client') {
+      const now = this.time.now;
+      for (const [id, t] of [...this.pickPending]) {
+        if (now - t >= 1200) this.pickPending.delete(id);
+      }
+      let free = pouch.capacity - pouch.count - this.pickPending.size;
+      for (const it of near) {
+        if (it.netId < 0) continue;
+        const t = this.pickPending.get(it.netId);
+        if (t !== undefined && now - t < 1200) continue;
+        if (free <= 0) {
+          showDamage(this, px, py - 50, 'ถุงเต็ม!', '#ff6666', 1100);
+          break;
+        }
+        free--;
+        this.pickPending.set(it.netId, now);
+        this.netSync?.sendPick(it.netId);
+      }
+      return true;
+    }
+
     for (const it of near) {
       const loot = it.loot;
       if (!pouch.add(loot)) {
@@ -805,6 +849,11 @@ const cam = this.cameras.main;
         sfx.pickupRarity(loot.rarity);
         showDamage(this, this.actor.x, this.actor.y - 40, `+ ${loot.name}`, RARITY[loot.rarity].color, 1300);
       });
+      // host ออนไลน์: ประกาศให้ทุกคนรู้ว่าของชิ้นนี้มีเจ้าของแล้ว
+      if (this.netWorld && it.netId >= 0) {
+        if (it.netId < 1000) this.groundTaken.push(it.netId);
+        this.netSync?.sendGone(it.netId, net.myId);
+      }
     }
     return true;
   }
@@ -1022,6 +1071,94 @@ const cam = this.cameras.main;
     const z: number = end ? DEPTH.OVERLAY_TEXT + 10 : DEPTH.HUD + 2;
     this.actionBtn.setDepth(z).setStrokeStyle(3, end ? 0x7dff9b : 0xffd166).setVisible(true);
     this.actionLabel.setDepth(z + 1).setText(label).setVisible(true);
+  }
+  /** สร้างของตกพื้นที่ต้องซิงก์: ออนไลน์ host ตั้งเลขให้ของที่ตกใหม่ (เลข 1000 ขึ้นไป) */
+  private spawnItem(x: number, y: number, loot: DroppedLoot, source: ItemSource): DroppedItem {
+    const it = new DroppedItem(this, x, y, loot, source);
+    if (this.netWorld) it.netId = 1000 + this.dropSeq++;
+    this.items.push(it);
+    return it;
+  }
+
+  /** host: รายการของที่ตกใหม่ที่ยังอยู่ + เลขของพื้นแมพที่ถูกเก็บแล้ว (ส่งให้เพื่อนทุก 250 ms) */
+  private itemSnapshot(): { d: any[]; gc: number[] } {
+    const d: any[] = [];
+    for (const it of this.items) {
+      if (it.netId < 1000 || it.isCollected) continue;
+      const li = LOOT_TABLE.findIndex((l) => l.id === it.loot.id);
+      const ri = RARITY_IDS.indexOf(it.loot.rarity);
+      if (li < 0 || ri < 0) continue;
+      d.push([it.netId, Math.round(it.sprite.x), Math.round(it.sprite.y), li, ri, Math.max(0, ITEM_SOURCES.indexOf(it.source))]);
+    }
+    return { d, gc: this.groundTaken.slice(-60) };
+  }
+
+  /** host: เพื่อนขอเก็บของ — คนแรกที่มาถึงได้ ถ้าถูกเก็บไปแล้วก็เงียบ */
+  private onPickRequest(from: string, id: number) {
+    if (net.role !== 'host') return;
+    const it = this.items.find((d) => d.netId === id && !d.isCollected);
+    if (!it) return;
+    this.items = this.items.filter((d) => d !== it);
+    if (it.source === 'ground' && this.quest.def.kind === 'collect') {
+      this.quest.collected++;
+      this.lastHintAt = 0;
+    }
+    if (id < 1000) this.groundTaken.push(id);
+    it.collect(() => {});
+    this.netSync?.sendGone(id, from);
+  }
+
+  /** ฝั่งเพื่อน: ของ id ถูกเก็บแล้ว — by = ผู้ได้ (null = ไม่ทราบ ลบเฉย ๆ ไม่มีใครได้ของจากทางนี้) */
+  private takeNetItem(id: number, by: string | null) {
+    this.goneIds.add(id);
+    this.pickPending.delete(id);
+    const it = this.items.find((d) => d.netId === id && !d.isCollected);
+    if (!it) return;
+    this.items = this.items.filter((d) => d !== it);
+    if (it.source === 'ground' && this.quest.def.kind === 'collect') {
+      this.quest.collected++; // เควสเก็บของนับรวมจากทุกคน
+      this.lastHintAt = 0;
+    }
+    const loot = it.loot;
+    if (by !== null && by === net.myId) {
+      if (!pouch.add(loot)) showDamage(this, this.actor.x, this.actor.y - 50, 'ถุงเต็ม!', '#ff6666', 1100);
+      it.collect(() => {
+        sfx.pickupRarity(loot.rarity);
+        showDamage(this, this.actor.x, this.actor.y - 40, `+ ${loot.name}`, RARITY[loot.rarity].color, 1300);
+      });
+    } else {
+      it.collect(() => {});
+    }
+  }
+
+  /** ฝั่งเพื่อน: ปรับของบนพื้นให้ตรงกับรายการของ host (สร้างที่ขาด ลบที่เกิน) */
+  private onItemList(d: any[], gc: number[]) {
+    for (const g of gc) {
+      const id = Math.round(Number(g));
+      if (Number.isFinite(id) && !this.goneIds.has(id)) this.takeNetItem(id, null);
+    }
+    const present = new Set<number>();
+    for (const e of d.slice(0, 80)) {
+      if (!Array.isArray(e)) continue;
+      const id = Math.round(Number(e[0]));
+      const x = Number(e[1]);
+      const y = Number(e[2]);
+      const base = LOOT_TABLE[Math.round(Number(e[3]))];
+      const rarity = RARITY_IDS[Math.round(Number(e[4]))];
+      const src: ItemSource = ITEM_SOURCES[Math.round(Number(e[5]))] ?? 'other';
+      if (!Number.isFinite(id) || !Number.isFinite(x) || !Number.isFinite(y) || !base || !rarity) continue;
+      present.add(id);
+      if (this.goneIds.has(id) || this.items.some((it) => it.netId === id)) continue;
+      const it = new DroppedItem(this, x, y, { ...base, rarity }, src);
+      it.netId = id;
+      this.items.push(it);
+    }
+    for (const it of [...this.items]) {
+      if (it.netId >= 1000 && !present.has(it.netId)) {
+        it.destroy(); // host เอาออกแล้ว (มีคนเก็บไป) แต่ข้อความ "ใครได้" หาย
+        this.items = this.items.filter((x) => x !== it);
+      }
+    }
   }
   /** ผู้เล่นที่ตัวแทะ/บอสควรเล็ง: ใกล้สุดระหว่างเรา (ถ้ายังไม่ล้ม) กับตัวผีของเพื่อนที่ยังไม่ล้ม · id ว่าง = ตัวเรา */
   private nearestPlayer(fx?: number, fy?: number): { x: number; y: number; id?: string } {

@@ -9,7 +9,7 @@ import { burst, ringEffect, showDamage, makeShadow, syncShadow } from '../system
 
 type State = 'chase' | 'telegraph' | 'leap' | 'vanish' | 'fall' | 'cast' | 'recover';
 type AttackId = 'jump' | 'triangles' | 'vanish';
-
+const STATE_LIST: State[] = ['chase', 'telegraph', 'leap', 'vanish', 'fall', 'cast', 'recover'];
 interface TriZone {
   cx: number;
   cy: number;
@@ -76,7 +76,20 @@ export class MayaBoss extends BossBase {
   private history: Snap[] = [];
   private splitAt: number = 0;
   private cloneUntil: number = 0;
-
+  // ---------- โหมดตาม (ฝั่งเพื่อน) ----------
+  private fState: State = 'chase';
+  private fPrev: State = 'chase';
+  private fMr: number = 0; // วงเตือน: รัศมี / ความคืบหน้า / สี (0 ม่วง · 1 ชมพู)
+  private fMp: number = 0;
+  private fMc: number = 0;
+  private fAlpha: number = 1;
+  private fKx: number = 1;
+  private fKy: number = 1;
+  private fBody: boolean = true;
+  private fTint: string = '';
+  private fZones: { cx: number; cy: number; rot: number; size: number; p: number; f: number; e: boolean }[] = [];
+  private fClones = new Map<number, { img: any; shadow: any }>();
+  private fBroken = new Set<number>();
   constructor(scene: Phaser.Scene, x: number, y: number, hooks: BossHooks) {
     super(scene, BOSS_DEFS.maya, TEX, x, y, hooks);
     this.baseScale = this.sprite.scaleX;
@@ -130,7 +143,11 @@ export class MayaBoss extends BossBase {
     this.enterRecover(1200);
   }
   protected onTakeOver() {
+    this.clearFollowClones();
+    this.fZones = [];
     if (this.rage) this.pool = ['vanish', 'triangles'];
+    this.sprite.y += this.groundOffsetY; // ถ้า host หลุดตอนกำลังกระโดด ให้ลงพื้น
+    this.groundOffsetY = 0;
     this.sprite.setAlpha(1);
     this.sprite.body.enable = true;
     this.shadowVisible = true;
@@ -138,6 +155,7 @@ export class MayaBoss extends BossBase {
     this.enterChase();
   }
   protected onDie() {
+    this.clearFollowClones();
     this.clearClones(false);
     this.zones = [];
   }
@@ -146,6 +164,13 @@ export class MayaBoss extends BossBase {
   //  ร่างลวง — ให้ฉากเรียกตรวจตอนผู้เล่นโจมตี
   // =====================================================
   getDecoys(): DecoyRef[] {
+    if (this.follow) {
+      const arr: DecoyRef[] = [];
+      for (const [i, c] of this.fClones) {
+        if (!this.fBroken.has(i) && c.img.active) arr.push({ x: c.img.x, y: c.img.y, r: this.radius, index: i });
+      }
+      return arr;
+    }
     const out: DecoyRef[] = [];
     this.clones.forEach((c, i) => {
       if (!c.alive || !c.img.active) return;
@@ -155,6 +180,22 @@ export class MayaBoss extends BossBase {
   }
 
   hitDecoy(index: number): boolean {
+    if (this.follow) {
+      // ฝั่งตาม: แตกให้เห็นทันที แล้วแจ้ง host ให้แตกจริง (host วางสามเหลี่ยมลงโทษเอง)
+      const fc = this.fClones.get(index);
+      if (!fc || this.fBroken.has(index)) return false;
+      this.fBroken.add(index);
+      const x = fc.img.x;
+      const y = fc.img.y;
+      burst(this.scene, x, y, 0xd8c0ff, 16, 70, 6);
+      ringEffect(this.scene, x, y, 52, 0xb7a0ff, 260);
+      showDamage(this.scene, x, y - 30, 'ร่างปลอม!', '#c9b0ff', 800);
+      this.fClones.delete(index);
+      this.scene.tweens.add({ targets: fc.img, alpha: 0, duration: 180, onComplete: () => fc.img.destroy() });
+      this.scene.tweens.add({ targets: fc.shadow, alpha: 0, duration: 180, onComplete: () => fc.shadow.destroy() });
+      this.onNetDecoy?.(index);
+      return true;
+    }
     const c = this.clones[index];
     if (!c || !c.alive || !c.img.active) return false;
     c.alive = false;
@@ -192,7 +233,199 @@ export class MayaBoss extends BossBase {
       warnMs: C.punishWarnMs
     });
   }
+  // =====================================================
+  //  โหมดตาม — host ส่งสถานะ ฝั่งเพื่อนแสดงภาพเดียวกัน (ไม่มีดาเมจ)
+  // =====================================================
+  getNet(): any {
+    const e = super.getNet();
+    const J = MAYA.jump;
+    const V = MAYA.vanish;
+    e.ps = STATE_LIST.indexOf(this.state);
+    e.lx = Math.round(this.lockX);
+    e.ly = Math.round(this.lockY);
+    // วงเตือนบนพื้น: ตรงกับที่ host วาด (ท่ากระโดด / หายตัว)
+    let mr = 0;
+    let mp = 0;
+    let mc = 0;
+    if (this.state === 'telegraph' && this.current === 'jump') {
+      mr = J.radius;
+      mp = Phaser.Math.Clamp(1 - this.timer / J.telegraphMs, 0, 1);
+    } else if (this.state === 'leap') {
+      mr = J.radius;
+      mp = Phaser.Math.Clamp(this.elapsed / J.flightMs, 0, 1);
+    } else if (this.state === 'vanish') {
+      mr = V.radius;
+      mp = Phaser.Math.Clamp(this.elapsed / V.telegraphMs, 0, 1);
+      mc = 1;
+    } else if (this.state === 'fall') {
+      mr = V.radius;
+      mp = 1;
+      mc = 1;
+    }
+    e.mr = mr;
+    e.mp = Math.round(mp * 100) / 100;
+    e.mc = mc;
+    e.go = Math.round(this.groundOffsetY);
+    e.al = Math.round(this.sprite.alpha * 100) / 100;
+    e.kx = Math.round((this.sprite.scaleX / this.baseScale) * 1000) / 1000;
+    e.ky = Math.round((this.sprite.scaleY / this.baseScale) * 1000) / 1000;
+    e.bd = this.sprite.body && this.sprite.body.enable ? 1 : 0;
+    e.sv = this.shadowVisible ? 1 : 0;
+    // สามเหลี่ยม: [x, y, หมุน, ขนาด, ความคืบหน้าเตือน, แสงวาบ, ระเบิดแล้ว]
+    e.z = this.zones.map((z) => [
+      Math.round(z.cx),
+      Math.round(z.cy),
+      Math.round(z.rot * 1000) / 1000,
+      z.size,
+      z.exploded ? 1 : Math.round(Phaser.Math.Clamp(z.age / z.warnMs, 0, 1) * 100) / 100,
+      z.exploded ? Math.round(Phaser.Math.Clamp(z.flashLeft / MAYA.tri.flashMs, 0, 1) * 100) / 100 : 0,
+      z.exploded ? 1 : 0
+    ]);
+    // ร่างปลอมที่ยังไม่แตก: [ลำดับ, x, y]
+    const cl: number[][] = [];
+    this.clones.forEach((c, i) => {
+      if (c.alive && c.img.active) cl.push([i, Math.round(c.img.x), Math.round(c.img.y)]);
+    });
+    e.cl = cl;
+    return e;
+  }
 
+  protected onNet(e: any) {
+    const num = (v: any, d: number): number => (typeof v === 'number' && isFinite(v) ? v : d);
+    this.fState = STATE_LIST[Math.max(0, Math.min(STATE_LIST.length - 1, Math.round(num(e.ps, 0))))];
+    // ลงพื้นจากท่ากระโดด/ตกลงมา: วงแหวนกระแทกให้เห็นเหมือนที่ host
+    if (this.fPrev !== this.fState) {
+      if ((this.fPrev === 'leap' || this.fPrev === 'fall') && this.fState === 'recover') {
+        const r = this.fMr > 0 ? this.fMr : MAYA.jump.radius;
+        ringEffect(this.scene, this.lockX, this.lockY, r, 0xb07aff, 350);
+        burst(this.scene, this.lockX, this.lockY, 0xd8c0ff, 14, r * 0.8, 6);
+      }
+      this.fPrev = this.fState;
+    }
+    this.lockX = num(e.lx, this.lockX);
+    this.lockY = num(e.ly, this.lockY);
+    this.fMr = Phaser.Math.Clamp(num(e.mr, 0), 0, 300);
+    this.fMp = Phaser.Math.Clamp(num(e.mp, 0), 0, 1);
+    this.fMc = Math.round(num(e.mc, 0));
+    this.groundOffsetY = Phaser.Math.Clamp(num(e.go, 0), 0, 400);
+    this.fAlpha = Phaser.Math.Clamp(num(e.al, 1), 0, 1);
+    this.fKx = Phaser.Math.Clamp(num(e.kx, 1), 0.2, 3);
+    this.fKy = Phaser.Math.Clamp(num(e.ky, 1), 0.2, 3);
+    this.fBody = e.bd !== 0;
+    this.shadowVisible = e.sv !== 0;
+
+    const zs: { cx: number; cy: number; rot: number; size: number; p: number; f: number; e: boolean }[] = [];
+    if (Array.isArray(e.z)) {
+      for (const z of e.z.slice(0, 12)) {
+        if (!Array.isArray(z)) continue;
+        const cx = num(z[0], NaN);
+        const cy = num(z[1], NaN);
+        if (isNaN(cx) || isNaN(cy)) continue;
+        zs.push({
+          cx,
+          cy,
+          rot: num(z[2], 0),
+          size: Phaser.Math.Clamp(num(z[3], 110), 10, 300),
+          p: Phaser.Math.Clamp(num(z[4], 0), 0, 1),
+          f: Phaser.Math.Clamp(num(z[5], 0), 0, 1),
+          e: z[6] === 1
+        });
+      }
+    }
+    this.fZones = zs;
+    this.syncClones(e.cl);
+  }
+
+  protected followTick(delta: number) {
+    this.elapsed += delta;
+    this.sprite.setAlpha(this.fAlpha);
+    this.sprite.setScale(this.baseScale * this.fKx, this.baseScale * this.fKy);
+    if (this.sprite.body) this.sprite.body.enable = this.fBody;
+
+    // สีตัวตอนง้างท่า: สลับเมื่อสถานะเปลี่ยนเท่านั้น (ไม่ทับแฟลชตอนโดนตี)
+    const key = this.fState === 'telegraph' && Math.floor(this.elapsed / 100) % 2 === 0 ? 't' : 'n';
+    if (key !== this.fTint) {
+      this.fTint = key;
+      if (key === 't') this.sprite.setTint(0xcaa8ff);
+      else this.resetTint();
+    }
+
+    const g = this.gfx;
+    g.clear();
+    if (this.fMr > 0) this.drawMarker(this.fMr, this.fMp, this.fMc === 1 ? 0xff5a8a : 0xb07aff);
+    for (const z of this.fZones) {
+      if (z.e) {
+        const v = triVerts(z.cx, z.cy, z.rot, z.size);
+        g.fillStyle(0xffffff, 0.6 * z.f);
+        g.beginPath();
+        g.moveTo(v[0][0], v[0][1]);
+        g.lineTo(v[1][0], v[1][1]);
+        g.lineTo(v[2][0], v[2][1]);
+        g.closePath();
+        g.fillPath();
+      } else {
+        this.drawTri({ cx: z.cx, cy: z.cy, rot: z.rot, age: 0, exploded: false, flashLeft: 0, size: z.size, warnMs: 1 }, z.p);
+      }
+    }
+    for (const c of this.fClones.values()) {
+      if (c.img.active) {
+        c.img.setFlipX(this.sprite.flipX);
+        syncShadow(c.shadow, c.img, 0, true); // เงาผิดทิศ = เบาะแสร่างปลอม
+      }
+    }
+  }
+
+  /** ฝั่งตาม: ปรับร่างปลอมให้ตรงกับรายการของ host (สร้างที่ขาด ลบที่เกิน) */
+  private syncClones(list: any) {
+    const arr = Array.isArray(list) ? list.slice(0, 8) : [];
+    const present = new Set<number>();
+    for (const c of arr) {
+      if (!Array.isArray(c)) continue;
+      const idx = Math.round(Number(c[0]));
+      const x = Number(c[1]);
+      const y = Number(c[2]);
+      if (!Number.isFinite(idx) || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+      present.add(idx);
+      if (this.fBroken.has(idx)) continue; // เราตีแตกไปแล้ว รอ host ยืนยัน
+      const have = this.fClones.get(idx);
+      if (have) {
+        have.img.setPosition(x, y);
+        continue;
+      }
+      const shadow = makeShadow(
+        this.scene,
+        this.def.displayWidth * 0.85,
+        this.def.displayWidth * 0.22,
+        DEPTH.ENEMY_SHADOW,
+        0.35
+      );
+      const img = this.scene.add.image(x, y, TEX);
+      img.setScale(this.baseScale);
+      img.setFlipX(this.sprite.flipX);
+      img.setDepth(DEPTH.ENEMY);
+      syncShadow(shadow, img, 0, true);
+      this.fClones.set(idx, { img, shadow });
+    }
+    // ร่างที่ host เอาออกแล้ว (แตกหรือหมดเวลา) — ค่อย ๆ จางหาย
+    for (const [idx, fc] of [...this.fClones]) {
+      if (present.has(idx)) continue;
+      this.fClones.delete(idx);
+      this.scene.tweens.add({ targets: fc.img, alpha: 0, duration: 300, onComplete: () => fc.img.destroy() });
+      this.scene.tweens.add({ targets: fc.shadow, alpha: 0, duration: 300, onComplete: () => fc.shadow.destroy() });
+    }
+    for (const idx of [...this.fBroken]) {
+      if (!present.has(idx)) this.fBroken.delete(idx);
+    }
+  }
+
+  private clearFollowClones() {
+    for (const c of this.fClones.values()) {
+      if (c.img.active) c.img.destroy();
+      if (c.shadow && c.shadow.active) c.shadow.destroy();
+    }
+    this.fClones.clear();
+    this.fBroken.clear();
+  }
   // ---------- ตัวช่วย ----------
   private resetScale() {
     this.sprite.setScale(this.baseScale);

@@ -50,7 +50,8 @@ export abstract class BossBase {
   protected netFlip: boolean = false;
   /** ฉากตั้งไว้รับเหตุการณ์ "เราตีบอส" เพื่อส่งให้ host */
   onNetHit: ((damage: number) => void) | null = null;
-
+  /** ฝั่งตาม: ฉากตั้งไว้รับเหตุการณ์ "เราตีร่างปลอมลำดับที่ i" เพื่อส่งให้ host (มายาใช้) */
+  onNetDecoy: ((index: number) => void) | null = null;
   constructor(scene: Phaser.Scene, def: BossDef, textureKey: string, x: number, y: number, hooks: BossHooks) {
     this.scene = scene;
     // สำเนาตัวเลขเฉพาะตัว — บัฟเลือดใน The World ต้องไม่ย้อนไปแก้ตารางกลาง (ห้องฝึก/บอสตัวถัดไป)
@@ -111,6 +112,11 @@ export abstract class BossBase {
     const num = (v: any, d: number): number => (typeof v === 'number' && isFinite(v) ? v : d);
     this.netX = num(e.x, this.netX);
     this.netY = num(e.y, this.netY);
+    if (Math.hypot(this.netX - this.sprite.x, this.netY - this.sprite.y) > 400) {
+      this.sprite.x = this.netX; // กระโดดไกลมาก (เช่นมายาตกจากฟ้า) ไม่ต้องไหลช้า ๆ
+      this.sprite.y = this.netY;
+    }
+
     this.netFlip = e.f === 1;
     this.hp = Math.max(0, Math.min(this.def.hp, num(e.h, this.hp)));
     this.rage = e.rg === 1;

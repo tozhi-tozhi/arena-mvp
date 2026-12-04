@@ -19,6 +19,9 @@ export class DroppedItem {
   public isCollected: boolean = false;
   public loot: DroppedLoot;
   public readonly source: ItemSource;
+  /** เลขประจำตัวสำหรับซิงก์ออนไลน์ (-1 = ไม่ซิงก์) · ของพื้นแมพ 0.. · ของที่ host ทำตกใหม่ 1000.. */
+  public netId: number = -1;
+
   private scene: Phaser.Scene;
   private border: Phaser.GameObjects.Rectangle;
   private promptText: Phaser.GameObjects.Text;
