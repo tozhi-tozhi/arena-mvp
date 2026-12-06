@@ -99,13 +99,7 @@ export class OnlineScene extends Phaser.Scene {
     const now = this.time.now;
     if (now - this.diagAt >= DIAG_EVERY_MS) {
       this.diagAt = now;
-      let raw = 'ไม่มี';
-      try {
-        raw = localStorage.getItem('arena_lastroom') ?? 'ไม่มี';
-      } catch (_e) {
-        raw = 'อ่านไม่ได้';
-      }
-      this.diag.setText(`overlay ${this.overlay} · leaving ${this.leaving} · started ${net.started}\n` + (net.role ? net.panelLines().join('\n') : `จำห้อง: ${raw}`));
+      this.diag.setText(net.role ? net.panelLines().join('\n') : '');
     }
   }
 

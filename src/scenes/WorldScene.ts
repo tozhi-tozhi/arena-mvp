@@ -79,8 +79,6 @@ export class WorldScene extends Phaser.Scene {
   private reviveMs = 0;
   private actionHeld = false;
   private downAt = -1;
-  private downDiag!: Phaser.GameObjects.Text;
-  private overWhy = 'ยังไม่จบ';
 
   private spectate!: Phaser.GameObjects.Rectangle;
   private spectating = false;
@@ -285,10 +283,7 @@ const cam = this.cameras.main;
           .filter((s) => s.boss.isAlive && !s.boss.isSleeping)
           .map((s) => s.target)
       ],
-      onDeathShown: () => {
-        this.overWhy = 'ตายตรง ๆ (ไม่ผ่านระบบล้ม)';
-        this.onPlayerDied();
-      },
+      onDeathShown: () => this.onPlayerDied(),
       onDown: () => this.shouldGoDown()
     }, profiles.local);
     this.lastHpForChannel = this.actor.hp;
@@ -424,10 +419,7 @@ const cam = this.cameras.main;
             const sync = new NetWorldSync(this, () => this.areaMinions, () => this.areaBosses);
       sync.onDamage = (amount, fx, fy) => this.actor.takeDamage(amount, fx, fy); // ตัวแทะของ host ตีเราโดน
       sync.onBurn = (delta) => this.actor.applyBurn(delta); // ไฟของบอส host เผาเราโดน
-      sync.onOver = () => {
-        this.overWhy = 'host ประกาศ';
-        this.onPlayerDied();
-      };
+      sync.onOver = () => this.onPlayerDied(); // host ประกาศ: ล้มครบทุกคน
       sync.onRevive = () => {
         if (this.actor.isDowned) this.actor.revive(REVIVE_HP); // เพื่อนฟื้นให้
       };
@@ -446,10 +438,6 @@ const cam = this.cameras.main;
     this.spectate = this.add.rectangle(this.actor.x, this.actor.y, 2, 2, 0x000000, 0);
     this.spectating = false;
     this.reviveCandidate = null;
-    this.downDiag = this.add.text(12, GAME_HEIGHT - 10, '', {
-      fontFamily: 'monospace', fontSize: '11px', color: '#ffd166',
-      stroke: '#000000', strokeThickness: 3
-    }).setOrigin(0, 1).setDepth(DEPTH.HUD).setScrollFactor(0);
 
     this.reviveMs = 0;
     this.actionHeld = false;
@@ -1186,13 +1174,7 @@ const cam = this.cameras.main;
   /** ล้ม/ฟื้น: ตัดสินจบทริป (host) · กล้องดูเพื่อนตอนเราล้ม · ฟื้นเพื่อนด้วยการกดค้าง */
   private updateDownRevive(delta: number) {
     const now = this.time.now;
-    const dp = this.netGhosts ? this.netGhosts.peers() : [];
-    this.downDiag.setText(
-      `ล้ม ${this.actor.isDowned ? 'ใช่' : 'ไม่'} · hook ${this.actor.host.onDown ? 'มี' : 'ไม่มี'} · ` +
-      `ล้มได้ ${this.shouldGoDown() ? 'ใช่' : 'ไม่'} · netWorld ${this.netWorld} · ` +
-      `เพื่อน ${dp.length} (ล้ม ${dp.filter((p) => p.down).length}) · ` +
-      `ฟื้นได้ ${this.reviveCandidate ? 'ใช่' : 'ไม่'} · จบเพราะ ${this.overWhy}`
-    );
+
 
     if (this.actor.isDowned) {
       if (this.downAt < 0) this.downAt = now;
@@ -1201,7 +1183,7 @@ const cam = this.cameras.main;
     }
     // ต่อเน็ตหลุดตอนล้ม = ไม่มีใครมาฟื้นได้ จบทริปเอง
     if (this.actor.isDowned && (!this.netWorld || net.status !== 'online')) {
-      this.overWhy = 'เน็ตหลุดตอนล้ม';
+
       this.onPlayerDied();
       return;
     }
@@ -1217,7 +1199,6 @@ const cam = this.cameras.main;
     if (now - this.downAt < DOWN_HOLD_MS) return;
     const peers = this.netGhosts ? this.netGhosts.peers() : [];
     if (peers.some((p) => !p.down)) return;
-    this.overWhy = 'host เช็กว่าล้มครบ';
     this.netSync?.sendOver();
     this.onPlayerDied();
   }
