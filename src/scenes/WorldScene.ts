@@ -370,7 +370,7 @@ const cam = this.cameras.main;
 
     const info = DEV_TOOLS
       ? `${this.scaling.label} · แอเรีย ${this.areaIndex} · บอส ${bossCount} · แทะ ${this.areaMinions.length} · จุดฟื้น ${this.healShrines.length} · HP ${this.actor.hp}/${this.actor.character.maxHP} · sig ${this.worldSig()} · B ถุง · N ใหม่ · G ของ · K ตาย`
-      : `${this.scaling.label} · แอเรีย ${L.cols * L.rows} แผ่น · B เปิดถุง`;
+      : `${this.scaling.label} · แอเรีย ${this.areaIndex} · B เปิดถุง${this.netWorld ? ` · sig ${this.worldSig()}` : ''}`;
     this.add.text(GAME_WIDTH - 12, GAME_HEIGHT - 10, info, {
       fontFamily: '"Noto Sans Thai", monospace', fontSize: '11px',
       color: '#d8cfb8', stroke: '#000000', strokeThickness: 3

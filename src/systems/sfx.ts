@@ -18,7 +18,7 @@ const HEART_VOL = 1;       // หัวใจเต้น
 const TENSION_VOL = 0.05;  // เสียงทุ้มตึงเครียดตอนสู้บอส
 // ตัวคูณความดังชั่วคราว — ใช้ตอนเล่นเสียงของท่าเพื่อน (ตั้งแล้วคืนค่าในจังหวะเดียว)
 let volMul = 1;
-const REMOTE_VOL = 0.8; // ชั่วคราวระหว่างวัด (ค่าเดิม 0.45)
+const REMOTE_VOL = 0.6;
 function getCtx(): AudioContext | null {
   if (muted) return null;
   if (!ctx) {

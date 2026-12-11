@@ -71,4 +71,4 @@ export const AIM_ASSIST_RANGE = 190;   // บอสอยู่ใกล้ก�
 export const AIM_ASSIST_ANGLE = 75;    // กรวยช่วยเล็ง (องศา จากทิศที่หันอยู่)
 
 // เครื่องมือช่วยทดสอบ (หน้า Base: F2 แจกของ, F9 ล้างเซฟ) — ปิดก่อนปล่อยเกมจริง
-export const DEV_TOOLS = true;
+export const DEV_TOOLS = (import.meta as any).env?.DEV === true;
